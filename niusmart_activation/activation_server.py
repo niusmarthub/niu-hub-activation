@@ -1452,8 +1452,25 @@ def homeassistant_features_loop():
 def netbird_enrollment(source):
     if not isinstance(source, dict):
         return {}
-    return {key: source[key].strip() for key in ('setup_key', 'management_url', 'admin_url')
+    return {key: source[key].strip() for key in ('setup_key', 'management_url', 'admin_url', 'repository')
             if is_nonblank(source.get(key))}
+
+
+def fetch_netbird_enrollment(config):
+    try:
+        result = api({
+            'action': 'netbird',
+            'site_id': config['site_id'],
+            'hub_identifier': config['hub_identifier'],
+            'api_key': config['api_key'],
+        }, endpoint(config, 'hub-activation.php'))
+    except urllib.error.HTTPError as exc:
+        if exc.code == 400:
+            # Les serveurs antérieurs ne reconnaissent pas encore cette action.
+            exc.close()
+            return {}
+        raise
+    return netbird_enrollment(result.get('netbird'))
 
 
 def netbird_loop():
@@ -1472,8 +1489,6 @@ def netbird_loop():
                     settings['setup_key'] = options['netbird_setup_key']
                 if is_nonblank(options.get('netbird_repository')):
                     settings['repository'] = options['netbird_repository'].strip()
-                elif isinstance(legacy, dict) and is_nonblank(legacy.get('repository')):
-                    settings['repository'] = legacy['repository'].strip()
 
                 def save_pending(slug):
                     if slug is None:
@@ -1484,6 +1499,7 @@ def netbird_loop():
                 pending = load_json(NETBIRD_PENDING_FILE) or {}
                 NETBIRD_STATUS = provision_netbird(
                     settings, config['device_code'], pending.get('slug'), save_pending,
+                    fetch_settings=lambda: fetch_netbird_enrollment(config),
                 )
         except Exception as exc:
             NETBIRD_STATUS = 'Vérification ou installation indisponible'
