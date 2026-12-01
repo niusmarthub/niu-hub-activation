@@ -657,6 +657,10 @@ def confirm_pending():
         if existing != make_backup(config):
             raise RuntimeError('Backup existant different; intervention requise')
     write_json_atomic(BACKUP_FILE, make_backup(config))
+    if pending.get('initialize_homeassistant') is True:
+        write_json_atomic(DATA_DIR / 'homeassistant_bootstrap.json', {
+            'hub_identifier': config['hub_identifier'], 'site_id': config['site_id'],
+        })
     PENDING_FILE.unlink(missing_ok=True)
     if TUYA_DISCOVERY_ENABLED:
         request_discovery()
@@ -1332,6 +1336,79 @@ def tablet_loop():
         STOP.wait(60)
 
 
+def homeassistant_bootstrap_loop():
+    from hub_bootstrap import configure_bms, connect_mqtt_integration, install_bms, install_dashboards, install_inputs
+
+    root = SHARED_FILE.parent.parent
+    marker = DATA_DIR / 'homeassistant_bootstrap.json'
+    mqtt_ready = dashboards_ready = False
+    last_bms_status = None
+    while not STOP.is_set():
+        try:
+            config = load_active_config()
+            if validate_identity_for_sync(config) and not PENDING_FILE.exists():
+                identity = {key: config[key] for key in ('hub_identifier', 'site_id')}
+                if load_json(marker) != identity:
+                    return
+                addon_options = load_json(ADDON_OPTIONS) or {}
+                tablet_enabled = addon_options.get('local_tablet') is True
+                if tablet_enabled and not dashboards_ready:
+                    try:
+                        install_dashboards(root)
+                        dashboards_ready = True
+                        diagnostic('homeassistant_bootstrap', phase='tablet', result='ready')
+                    except Exception as exc:
+                        diagnostic_error('homeassistant_bootstrap_tablet_error', exc)
+                if not mqtt_ready and MQTT_BROKER_STATUS in ('ready', 'existing_configuration'):
+                    if connect_mqtt_integration(root):
+                        install_inputs(root, config['device_code'])
+                        mqtt_ready = True
+                        diagnostic('homeassistant_bootstrap', phase='mqtt', result='ready')
+                bms_ready = True
+                if (config.get('site_config') or {}).get('has_solar_panels') == 1:
+                    added = install_bms(root)
+                    addresses = addon_options.get('bms_addresses') or []
+                    if added:
+                        diagnostic('homeassistant_bootstrap', phase='bms_integration',
+                                   result='redémarrage de Home Assistant requis')
+                    if addresses:
+                        bms_status = configure_bms(root, addresses)
+                        if bms_status != last_bms_status:
+                            diagnostic('homeassistant_bootstrap', phase='bms', result=bms_status)
+                            last_bms_status = bms_status
+                        bms_ready = bms_status == 'prêt'
+                if mqtt_ready and bms_ready and (dashboards_ready or not tablet_enabled):
+                    return
+        except Exception as exc:
+            diagnostic_error('homeassistant_bootstrap_error', exc)
+        STOP.wait(60)
+
+
+def homeassistant_automations_loop():
+    from hub_automations import provision_automations, provision_shell_commands
+
+    pending = DATA_DIR / 'automation_reload_pending.json'
+    previous = None
+    while not STOP.is_set():
+        try:
+            config = load_active_config()
+            if validate_identity_for_sync(config) and not PENDING_FILE.exists():
+                root = SHARED_FILE.parent.parent
+                commands = provision_shell_commands(root)
+                if commands != previous:
+                    diagnostic('homeassistant_shell_commands', result=commands)
+                    previous = commands
+                if commands == 'prêt':
+                    result = provision_automations(root, pending, write_json_atomic)
+                    diagnostic('homeassistant_automations', result=result)
+                    return
+                if commands == 'configuration personnalisée':
+                    return
+        except Exception as exc:
+            diagnostic_error('homeassistant_automations_error', exc)
+        STOP.wait(60)
+
+
 def homeassistant_features_loop():
     from hub_eco_diagnostic import diagnostic_rows, install_eco_diagnostics
     from hub_solar import (direct_diagnostic_rows, legacy_measures, read_solar,
@@ -1474,7 +1551,7 @@ def fetch_netbird_enrollment(config):
 
 
 def netbird_loop():
-    from hub_netbird import provision_netbird
+    from hub_netbird import NetBirdSupervisorHTTPError, provision_netbird
 
     global NETBIRD_STATUS
     while not STOP.is_set():
@@ -1501,6 +1578,9 @@ def netbird_loop():
                     settings, config['device_code'], pending.get('slug'), save_pending,
                     fetch_settings=lambda: fetch_netbird_enrollment(config),
                 )
+        except NetBirdSupervisorHTTPError as exc:
+            NETBIRD_STATUS = str(exc)
+            diagnostic('netbird_error', phase=exc.phase, http=exc.status, message=NETBIRD_STATUS)
         except Exception as exc:
             NETBIRD_STATUS = 'Vérification ou installation indisponible'
             diagnostic_error('netbird_error', exc)
@@ -1716,7 +1796,7 @@ class Handler(BaseHTTPRequestHandler):
                 if existing_identifier() is not None:
                     raise RuntimeError('Identifiant deja attribue; activation interdite')
                 save_active_config(config, activation=True, netbird_settings=netbird_enrollment(result.get('netbird')))
-                write_json_atomic(PENDING_FILE, {'activation_id':aid})
+                write_json_atomic(PENDING_FILE, {'activation_id': aid, 'initialize_homeassistant': True})
                 try:
                     confirm_pending()
                 except Exception:
@@ -1755,6 +1835,8 @@ if __name__ == '__main__':
     Thread(target=cellular_web_sync_loop, daemon=True).start()
     Thread(target=eco_control_loop, daemon=True).start()
     Thread(target=homeassistant_features_loop, daemon=True).start()
+    Thread(target=homeassistant_bootstrap_loop, daemon=True).start()
+    Thread(target=homeassistant_automations_loop, daemon=True).start()
     Thread(target=can_watchdog_loop, daemon=True).start()
     Thread(target=solar_web_sync_loop, daemon=True).start()
     Thread(target=entity_state_sync_loop, daemon=True).start()

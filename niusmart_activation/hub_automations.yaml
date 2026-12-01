@@ -1,0 +1,247 @@
+- id: '1789430451795'
+  initial_state: false
+  alias: NiuSmart - Réception des commandes
+  description: Reçoit les commandes du portail NiuSmart et contrôle les appareils
+    dans Home Assistant.
+  triggers:
+  - trigger: webhook
+    webhook_id: niusmart_command
+    allowed_methods:
+    - POST
+    local_only: true
+  conditions: []
+  actions:
+  - variables:
+      niusmart_entity: '{{ trigger.json.entity_id | default('''') }}'
+      niusmart_command: '{{ trigger.json.command | default('''') }}'
+  - choose:
+    - conditions:
+      - condition: template
+        value_template: '{{ niusmart_entity.startswith(''switch.'') and niusmart_command
+          == ''on'' }}'
+      sequence:
+      - action: switch.turn_on
+        target:
+          entity_id: '{{ niusmart_entity }}'
+    - conditions:
+      - condition: template
+        value_template: '{{ niusmart_entity.startswith(''switch.'') and niusmart_command
+          == ''off'' }}'
+      sequence:
+      - action: switch.turn_off
+        target:
+          entity_id: '{{ niusmart_entity }}'
+    - conditions:
+      - condition: template
+        value_template: "{{ niusmart_entity in ['climate.control_niu_dometic_r1_thermostat','climate.control_niu_dometic_r2_thermostat']\n
+          \  and niusmart_command in ['hvac_off','hvac_fan_only','hvac_heat','hvac_cool']
+          }}"
+      sequence:
+      - action: climate.set_hvac_mode
+        target:
+          entity_id: '{{ niusmart_entity }}'
+        data:
+          hvac_mode: '{{ niusmart_command | replace(''hvac_'','''') }}'
+    - conditions:
+      - condition: template
+        value_template: "{{ niusmart_entity in ['climate.control_niu_dometic_r1_thermostat','climate.control_niu_dometic_r2_thermostat']\n
+          \  and niusmart_command in ['fan_auto','fan_1','fan_2','fan_3'] }}"
+      sequence:
+      - action: climate.set_fan_mode
+        target:
+          entity_id: '{{ niusmart_entity }}'
+        data:
+          fan_mode: '{% set modes = {''fan_auto'':''AUTO'',''fan_1'':''Vitesse 1'',''fan_2'':''Vitesse
+            2'',''fan_3'':''Vitesse 3''} %} {{ modes[niusmart_command] }}'
+    - conditions:
+      - condition: template
+        value_template: "{{ niusmart_entity in ['climate.control_niu_dometic_r1_thermostat','climate.control_niu_dometic_r2_thermostat']\n
+          \  and niusmart_command is match('^temp_c_[0-9]{1,2}(\\\\.[0-9])?$') }}"
+      sequence:
+      - action: climate.set_temperature
+        target:
+          entity_id: '{{ niusmart_entity }}'
+        data:
+          temperature: '{{ niusmart_command | replace(''temp_c_'','''') | float }}'
+  mode: queued
+  max: 20
+- id: niusmart_schedule_sync
+  initial_state: false
+  alias: NiuSmart - Synchroniser les horaires
+  description: Télécharge une copie locale; garde la précédente en cas de panne Internet.
+  triggers:
+  - trigger: homeassistant
+    event: start
+  - trigger: time_pattern
+    minutes: /1
+    seconds: '0'
+  actions:
+  - action: shell_command.niusmart_schedule_pull
+  mode: single
+- id: niusmart_schedule_local_execution
+  initial_state: false
+  alias: NiuSmart - Exécuter les horaires locaux
+  description: Exécute seulement la dernière transition prévue pour chaque relais.
+  triggers:
+  - trigger: homeassistant
+    event: start
+  - trigger: time_pattern
+    minutes: /1
+    seconds: '15'
+  actions:
+  - action: shell_command.niusmart_schedule_due
+    response_variable: niusmart_due_result
+  - condition: template
+    value_template: '{{ niusmart_due_result.returncode == 0 }}'
+  - repeat:
+      for_each: '{{ niusmart_due_result.stdout | from_json(default=[]) }}'
+      sequence:
+      - choose:
+        - conditions: '{{ repeat.item.command == ''on'' }}'
+          sequence:
+          - action: switch.turn_on
+            target:
+              entity_id: '{{ repeat.item.entity_id }}'
+        default:
+        - action: switch.turn_off
+          target:
+            entity_id: '{{ repeat.item.entity_id }}'
+      - action: shell_command.niusmart_schedule_ack
+        data:
+          entity_id: '{{ repeat.item.entity_id }}'
+          event_id: '{{ repeat.item.event_id }}'
+        response_variable: niusmart_ack_result
+      - if: '{{ niusmart_ack_result.returncode != 0 }}'
+        then:
+        - stop: L'accusé de réception de l'horaire a échoué.
+          error: true
+  mode: single
+- id: '1789432046657'
+  initial_state: false
+  alias: NiuSmart - Vérification des commandes
+  description: Vérifie automatiquement les commandes provenant du portail NiuSmart.
+  triggers:
+  - trigger: time_pattern
+    seconds: /2
+  conditions: []
+  actions:
+  - action: shell_command.niusmart_poll_command
+  mode: single
+- id: '1790738523516'
+  initial_state: false
+  alias: NiuSmart - Synchronisation Dometic
+  description: Synchronisation Dometic R1/R2 et Power Fail vers NiuSmart
+  triggers:
+  - trigger: state
+    entity_id:
+    - climate.control_niu_dometic_r1_thermostat
+    - climate.control_niu_dometic_r2_thermostat
+    - binary_sensor.control_niu_dometic_diagnostics_niu_dometic_r1_power_fail
+    - binary_sensor.control_niu_dometic_diagnostics_niu_dometic_r2_power_fail
+  conditions: []
+  actions:
+  - delay:
+      seconds: 1
+  - action: rest_command.niusmart_send_state
+    continue_on_error: true
+    data:
+      entity_id: climate.control_niu_dometic_r1_thermostat
+      state: '{{ states(''climate.control_niu_dometic_r1_thermostat'') }}'
+      source: niu_can
+      attributes:
+        etat_reel: "{{ state_attr(\n  'climate.control_niu_dometic_r1_thermostat',\n
+          \ 'etat_reel'\n) }}"
+        mode_reel: "{{ state_attr(\n  'climate.control_niu_dometic_r1_thermostat',\n
+          \ 'mode_reel'\n) }}"
+        ventilateur: "{{ state_attr(\n  'climate.control_niu_dometic_r1_thermostat',\n
+          \ 'ventilateur'\n) }}"
+        consigne_chauffage_f: "{{ state_attr(\n  'climate.control_niu_dometic_r1_thermostat',\n
+          \ 'consigne_chauffage_f'\n) }}"
+        consigne_climatisation_f: "{{ state_attr(\n  'climate.control_niu_dometic_r1_thermostat',\n
+          \ 'consigne_climatisation_f'\n) }}"
+  - action: rest_command.niusmart_send_state
+    continue_on_error: true
+    data:
+      entity_id: climate.control_niu_dometic_r2_thermostat
+      state: '{{ states(''climate.control_niu_dometic_r2_thermostat'') }}'
+      source: niu_can
+      attributes:
+        etat_reel: "{{ state_attr(\n  'climate.control_niu_dometic_r2_thermostat',\n
+          \ 'etat_reel'\n) }}"
+        mode_reel: "{{ state_attr(\n  'climate.control_niu_dometic_r2_thermostat',\n
+          \ 'mode_reel'\n) }}"
+        ventilateur: "{{ state_attr(\n  'climate.control_niu_dometic_r2_thermostat',\n
+          \ 'ventilateur'\n) }}"
+        consigne_chauffage_f: "{{ state_attr(\n  'climate.control_niu_dometic_r2_thermostat',\n
+          \ 'consigne_chauffage_f'\n) }}"
+        consigne_climatisation_f: "{{ state_attr(\n  'climate.control_niu_dometic_r2_thermostat',\n
+          \ 'consigne_climatisation_f'\n) }}"
+  - action: rest_command.niusmart_send_state
+    continue_on_error: true
+    data:
+      entity_id: binary_sensor.control_niu_dometic_diagnostics_niu_dometic_r1_power_fail
+      state: "{{\n  states(\n    'binary_sensor.control_niu_dometic_diagnostics_niu_dometic_r1_power_fail'\n
+        \ )\n}}"
+      source: niu_can
+      attributes: {}
+  - action: rest_command.niusmart_send_state
+    continue_on_error: true
+    data:
+      entity_id: binary_sensor.control_niu_dometic_diagnostics_niu_dometic_r2_power_fail
+      state: "{{\n  states(\n    'binary_sensor.control_niu_dometic_diagnostics_niu_dometic_r2_power_fail'\n
+        \ )\n}}"
+      source: niu_can
+      attributes: {}
+  - delay:
+      seconds: 3
+  - action: rest_command.niusmart_send_state
+    continue_on_error: true
+    data:
+      entity_id: climate.control_niu_dometic_r1_thermostat
+      state: '{{ states(''climate.control_niu_dometic_r1_thermostat'') }}'
+      source: niu_can
+      attributes:
+        etat_reel: "{{ state_attr(\n  'climate.control_niu_dometic_r1_thermostat',\n
+          \ 'etat_reel'\n) }}"
+        mode_reel: "{{ state_attr(\n  'climate.control_niu_dometic_r1_thermostat',\n
+          \ 'mode_reel'\n) }}"
+        ventilateur: "{{ state_attr(\n  'climate.control_niu_dometic_r1_thermostat',\n
+          \ 'ventilateur'\n) }}"
+        consigne_chauffage_f: "{{ state_attr(\n  'climate.control_niu_dometic_r1_thermostat',\n
+          \ 'consigne_chauffage_f'\n) }}"
+        consigne_climatisation_f: "{{ state_attr(\n  'climate.control_niu_dometic_r1_thermostat',\n
+          \ 'consigne_climatisation_f'\n) }}"
+  - action: rest_command.niusmart_send_state
+    continue_on_error: true
+    data:
+      entity_id: climate.control_niu_dometic_r2_thermostat
+      state: '{{ states(''climate.control_niu_dometic_r2_thermostat'') }}'
+      source: niu_can
+      attributes:
+        etat_reel: "{{ state_attr(\n  'climate.control_niu_dometic_r2_thermostat',\n
+          \ 'etat_reel'\n) }}"
+        mode_reel: "{{ state_attr(\n  'climate.control_niu_dometic_r2_thermostat',\n
+          \ 'mode_reel'\n) }}"
+        ventilateur: "{{ state_attr(\n  'climate.control_niu_dometic_r2_thermostat',\n
+          \ 'ventilateur'\n) }}"
+        consigne_chauffage_f: "{{ state_attr(\n  'climate.control_niu_dometic_r2_thermostat',\n
+          \ 'consigne_chauffage_f'\n) }}"
+        consigne_climatisation_f: "{{ state_attr(\n  'climate.control_niu_dometic_r2_thermostat',\n
+          \ 'consigne_climatisation_f'\n) }}"
+  - action: rest_command.niusmart_send_state
+    continue_on_error: true
+    data:
+      entity_id: binary_sensor.control_niu_dometic_diagnostics_niu_dometic_r1_power_fail
+      state: "{{\n  states(\n    'binary_sensor.control_niu_dometic_diagnostics_niu_dometic_r1_power_fail'\n
+        \ )\n}}"
+      source: niu_can
+      attributes: {}
+  - action: rest_command.niusmart_send_state
+    continue_on_error: true
+    data:
+      entity_id: binary_sensor.control_niu_dometic_diagnostics_niu_dometic_r2_power_fail
+      state: "{{\n  states(\n    'binary_sensor.control_niu_dometic_diagnostics_niu_dometic_r2_power_fail'\n
+        \ )\n}}"
+      source: niu_can
+      attributes: {}
+  mode: restart
