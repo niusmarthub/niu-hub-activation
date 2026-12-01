@@ -38,3 +38,11 @@ La fonction complète nécessite deux composants : l’extension Niu Hub Activat
 4. Après réussite sur les deux unités, préparer la mise à jour des autres hubs; garder une confirmation explicite avant le lancement de chaque unité.
 
 Le passage à l’étape suivante dépend du résultat observé de l’étape précédente. Une erreur arrête le déploiement de l’unité concernée et reste visible dans l’historique NiuSmart.
+
+
+## Isolation de la nouvelle API
+
+- Créer un nouveau fichier PHP versionné pour l’API de la nouvelle version de Niu Hub Activation. Ne pas remplacer ni modifier le point d’entrée actuellement utilisé par les versions antérieures.
+- Configurer explicitement l’extension candidate pour appeler cette nouvelle URL. Les anciennes extensions continuent d’appeler leur URL actuelle et gardent leur comportement.
+- Garder les actions et validations de l’ancienne API inchangées. La nouvelle API reprend les validations nécessaires, puis ajoute le précontrôle/mise à jour et le flux de réinitialisation avec ses états et accusés.
+- Déployer l’extension candidate et le nouveau fichier PHP comme un ensemble cohérent, après revue. Ne pas mettre le nouveau fichier en production pendant le développement ni changer l’URL des hubs existants.
