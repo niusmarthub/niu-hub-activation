@@ -26,7 +26,7 @@ ports:
 ports_description:
   8099/tcp: "Interface d'activation Niu Hub (reseau local uniquement)"
 options:
-  local_tablet: false
+  local_tablet: true
   bms_sync: false
 schema:
   local_tablet: bool

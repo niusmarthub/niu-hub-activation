@@ -657,6 +657,10 @@ def confirm_pending():
         if existing != make_backup(config):
             raise RuntimeError('Backup existant different; intervention requise')
     write_json_atomic(BACKUP_FILE, make_backup(config))
+    if pending.get('initialize_homeassistant') is True:
+        write_json_atomic(DATA_DIR / 'homeassistant_bootstrap.json', {
+            'hub_identifier': config['hub_identifier'], 'site_id': config['site_id'],
+        })
     PENDING_FILE.unlink(missing_ok=True)
     if TUYA_DISCOVERY_ENABLED:
         request_discovery()
@@ -1332,6 +1336,39 @@ def tablet_loop():
         STOP.wait(60)
 
 
+def homeassistant_bootstrap_loop():
+    from hub_bootstrap import connect_mqtt_integration, install_dashboards, install_inputs
+
+    root = SHARED_FILE.parent.parent
+    marker = DATA_DIR / 'homeassistant_bootstrap.json'
+    mqtt_ready = dashboards_ready = False
+    while not STOP.is_set():
+        try:
+            config = load_active_config()
+            if validate_identity_for_sync(config) and not PENDING_FILE.exists():
+                identity = {key: config[key] for key in ('hub_identifier', 'site_id')}
+                if load_json(marker) != identity:
+                    return
+                tablet_enabled = (load_json(ADDON_OPTIONS) or {}).get('local_tablet') is True
+                if tablet_enabled and not dashboards_ready:
+                    try:
+                        install_dashboards(root)
+                        dashboards_ready = True
+                        diagnostic('homeassistant_bootstrap', phase='tablet', result='ready')
+                    except Exception as exc:
+                        diagnostic_error('homeassistant_bootstrap_tablet_error', exc)
+                if not mqtt_ready and MQTT_BROKER_STATUS in ('ready', 'existing_configuration'):
+                    if connect_mqtt_integration(root):
+                        install_inputs(root, config['device_code'])
+                        mqtt_ready = True
+                        diagnostic('homeassistant_bootstrap', phase='mqtt', result='ready')
+                if mqtt_ready and (dashboards_ready or not tablet_enabled):
+                    return
+        except Exception as exc:
+            diagnostic_error('homeassistant_bootstrap_error', exc)
+        STOP.wait(60)
+
+
 def homeassistant_automations_loop():
     from hub_automations import provision_automations, provision_shell_commands
 
@@ -1744,7 +1781,7 @@ class Handler(BaseHTTPRequestHandler):
                 if existing_identifier() is not None:
                     raise RuntimeError('Identifiant deja attribue; activation interdite')
                 save_active_config(config, activation=True, netbird_settings=netbird_enrollment(result.get('netbird')))
-                write_json_atomic(PENDING_FILE, {'activation_id':aid})
+                write_json_atomic(PENDING_FILE, {'activation_id': aid, 'initialize_homeassistant': True})
                 try:
                     confirm_pending()
                 except Exception:
@@ -1783,6 +1820,7 @@ if __name__ == '__main__':
     Thread(target=cellular_web_sync_loop, daemon=True).start()
     Thread(target=eco_control_loop, daemon=True).start()
     Thread(target=homeassistant_features_loop, daemon=True).start()
+    Thread(target=homeassistant_bootstrap_loop, daemon=True).start()
     Thread(target=homeassistant_automations_loop, daemon=True).start()
     Thread(target=can_watchdog_loop, daemon=True).start()
     Thread(target=solar_web_sync_loop, daemon=True).start()

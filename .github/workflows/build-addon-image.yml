@@ -35,7 +35,7 @@ jobs:
       - name: Test batch transport and hub features
         run: |
           PYTHONPATH=niusmart_activation:tests python3 -m unittest -q \
-            test_release_042 test_activation test_mqtt_features test_mqtt_relays test_router_traffic test_optional_modules test_netbird_status test_hub_automations
+            test_release_042 test_activation test_mqtt_features test_mqtt_relays test_router_traffic test_optional_modules test_netbird_status test_hub_automations test_hub_bootstrap
       - name: Build image and verify BMS import
         run: |
           docker build --platform linux/amd64 --tag niu-addon-validation:local niusmart_activation
