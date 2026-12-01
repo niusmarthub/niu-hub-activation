@@ -52,11 +52,11 @@ CLIMATE_CARD = {
 }
 
 
-def core_api(path, data=None):
+def core_api(path, data=None, *, method=None):
     request = Request(f"http://supervisor/core/api/{path}", data=data, headers={
         "Authorization": f"Bearer {os.environ['SUPERVISOR_TOKEN']}",
         "Content-Type": "application/json",
-    })
+    }, method=method)
     with urlopen(request, timeout=10) as response:
         return json.load(response)
 

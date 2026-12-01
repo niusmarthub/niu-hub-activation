@@ -1,5 +1,11 @@
 name: Build Niu Hub Activation images
 on:
+  pull_request:
+    branches: [main, fix/rem0022-netbird-automations]
+    paths:
+      - "niusmart_activation/**"
+      - "tests/**"
+      - ".github/workflows/build-addon-image.yml"
   push:
     branches: [main]
     paths:
@@ -10,13 +16,12 @@ on:
   workflow_dispatch:
 permissions:
   contents: read
-  packages: write
 concurrency:
   group: addon-image-${{ github.ref }}
   cancel-in-progress: false
 jobs:
   validate:
-    if: github.ref == 'refs/heads/main'
+    if: github.event_name == 'pull_request' || github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -35,13 +40,26 @@ jobs:
       - name: Test batch transport and hub features
         run: |
           PYTHONPATH=niusmart_activation:tests python3 -m unittest -q \
-            test_release_042 test_activation test_mqtt_features test_mqtt_relays test_router_traffic test_optional_modules test_netbird_status test_hub_automations
+            test_release_042 test_activation test_mqtt_features test_mqtt_relays test_router_traffic test_optional_modules test_netbird_status test_hub_automations test_hub_bootstrap
       - name: Build image and verify BMS import
         run: |
           docker build --platform linux/amd64 --tag niu-addon-validation:local niusmart_activation
           docker run --rm --entrypoint python3 niu-addon-validation:local /usr/local/bin/hub_bms.py
+          docker run --rm --entrypoint python3 niu-addon-validation:local -c '
+          import hashlib, json, pathlib
+          assets = pathlib.Path("/usr/local/share")
+          bms = assets / "niu_bms_ble"
+          assert json.loads((bms / "manifest.json").read_text())["version"] == "2.20.0"
+          assert (bms / "LICENSE").is_file()
+          kiosk = assets / "niu_tablet" / "kiosk-mode.js"
+          assert hashlib.sha256(kiosk.read_bytes()).hexdigest() == "3204d51b4a2b21e740ea17fbdf38bc81cce6be95d866247cc4b31905cecaebf1"
+          assert kiosk.with_suffix(".LICENSE").is_file()
+          '
   publish:
     needs: validate
+    permissions:
+      contents: read
+      packages: write
     if: >-
       github.event_name == 'workflow_dispatch' ||
       (github.event_name == 'push' && endsWith(github.event.head_commit.message, '[publish 0.4.9]'))
