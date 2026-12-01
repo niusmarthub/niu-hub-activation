@@ -46,7 +46,7 @@ def tunnel_ipv4():
     return None
 
 
-def provision_netbird(settings, hub_name, pending, save_pending):
+def provision_netbird(settings, hub_name, pending, save_pending, *, fetch_settings=None):
     installed = [
         row for row in supervisor("/addons").get("addons", [])
         if NETBIRD_SLUG.fullmatch(row.get("slug", ""))
@@ -54,7 +54,6 @@ def provision_netbird(settings, hub_name, pending, save_pending):
     if len(installed) > 1:
         return "Plusieurs installations NetBird détectées"
 
-    setup_key = settings.get("setup_key")
     started_here = bool(pending)
     if installed:
         slug = installed[0]["slug"]
@@ -68,7 +67,10 @@ def provision_netbird(settings, hub_name, pending, save_pending):
             return "Démarrage de NetBird en cours"
         if pending and pending != slug:
             return "Installation NetBird différente de celle prévue"
-    else:
+    if (not installed or started_here) and not settings.get("setup_key") and fetch_settings is not None:
+        settings = {**fetch_settings(), **settings}
+    setup_key = settings.get("setup_key")
+    if not installed:
         if not isinstance(setup_key, str) or not setup_key.strip():
             return "Installation en attente de la clé d’enrôlement"
         repository = settings.get("repository") or NETBIRD_REPOSITORY
