@@ -1332,6 +1332,22 @@ def tablet_loop():
         STOP.wait(60)
 
 
+def homeassistant_automations_loop():
+    from hub_automations import provision_automations
+
+    pending = DATA_DIR / 'automation_reload_pending.json'
+    while not STOP.is_set():
+        try:
+            config = load_active_config()
+            if validate_identity_for_sync(config) and not PENDING_FILE.exists():
+                result = provision_automations(SHARED_FILE.parent.parent, pending, write_json_atomic)
+                diagnostic('homeassistant_automations', result=result)
+                return
+        except Exception as exc:
+            diagnostic_error('homeassistant_automations_error', exc)
+        STOP.wait(60)
+
+
 def homeassistant_features_loop():
     from hub_eco_diagnostic import diagnostic_rows, install_eco_diagnostics
     from hub_solar import (direct_diagnostic_rows, legacy_measures, read_solar,
@@ -1755,6 +1771,7 @@ if __name__ == '__main__':
     Thread(target=cellular_web_sync_loop, daemon=True).start()
     Thread(target=eco_control_loop, daemon=True).start()
     Thread(target=homeassistant_features_loop, daemon=True).start()
+    Thread(target=homeassistant_automations_loop, daemon=True).start()
     Thread(target=can_watchdog_loop, daemon=True).start()
     Thread(target=solar_web_sync_loop, daemon=True).start()
     Thread(target=entity_state_sync_loop, daemon=True).start()

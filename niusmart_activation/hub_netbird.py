@@ -54,7 +54,8 @@ def provision_netbird(settings, hub_name, pending, save_pending, *, fetch_settin
     if len(installed) > 1:
         return "Plusieurs installations NetBird détectées"
 
-    started_here = bool(pending)
+    configure = bool(pending)
+    current_options = {}
     if installed:
         slug = installed[0]["slug"]
         info = supervisor(f"/addons/{slug}/info")
@@ -67,7 +68,15 @@ def provision_netbird(settings, hub_name, pending, save_pending, *, fetch_settin
             return "Démarrage de NetBird en cours"
         if pending and pending != slug:
             return "Installation NetBird différente de celle prévue"
-    if (not installed or started_here) and not settings.get("setup_key") and fetch_settings is not None:
+        options = info.get("options")
+        if isinstance(options, dict):
+            current_options = options
+            if "setup_key" in options and not any(
+                options.get(field) for field in ("setup_key", "hostname", "management_url")
+            ):
+                configure = True
+
+    if (not installed or configure) and not settings.get("setup_key") and fetch_settings is not None:
         settings = {**fetch_settings(), **settings}
     setup_key = settings.get("setup_key")
     if not installed:
@@ -95,20 +104,23 @@ def provision_netbird(settings, hub_name, pending, save_pending, *, fetch_settin
         slug = candidates[0]
         save_pending(slug)
         supervisor(f"/store/addons/{slug}/install", {}, timeout=120)
-        started_here = True
+        info = supervisor(f"/addons/{slug}/info")
+        current_options = info.get("options") or {}
+        configure = True
 
-    if started_here:
+    if configure:
         if not isinstance(setup_key, str) or not setup_key.strip():
             return "Configuration en attente de la clé d’enrôlement"
-        options = {"setup_key": setup_key.strip()}
+        options = {**current_options, "setup_key": setup_key.strip()}
         hostname = re.sub(r"[^a-z0-9-]+", "-", hub_name.lower()).strip("-")[:63].rstrip("-")
         if hostname:
             options["hostname"] = hostname
-        for field in ("management_url", "admin_url"):
-            if settings.get(field):
-                options[field] = settings[field]
+        if settings.get("management_url"):
+            options["management_url"] = settings["management_url"]
+        # admin_url is a control-plane URL, not part of the NetBird app schema.
+        options.pop("admin_url", None)
         supervisor(f"/addons/{slug}/options", {"options": options, "boot": "auto"})
     supervisor(f"/addons/{slug}/start", {}, timeout=45)
-    if started_here:
+    if pending or (configure and not installed):
         save_pending(None)
     return "Démarrage demandé · connexion au réseau à confirmer"

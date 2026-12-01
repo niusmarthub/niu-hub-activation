@@ -31,7 +31,7 @@ class NetbirdStatusTest(unittest.TestCase):
         empty_store = {"repositories": [], "addons": []}
         mirror_store = {"repositories": [{"slug": "abc", "source": repository}],
                         "addons": [{"slug": "abc_netbird"}]}
-        results = [{"addons": []}, empty_store, {}, mirror_store, {}, {}, {}]
+        results = [{"addons": []}, empty_store, {}, mirror_store, {}, {"options": {}}, {}, {}]
         with patch.object(hub_netbird, "supervisor", side_effect=results) as supervisor:
             hub_netbird.provision_netbird({}, "REM-0022", None, save_pending, fetch_settings=fetch)
         fetch.assert_called_once_with()
@@ -39,6 +39,7 @@ class NetbirdStatusTest(unittest.TestCase):
             call("/store/repositories", {"repository": repository}, timeout=45),
             call("/store"),
             call("/store/addons/abc_netbird/install", {}, timeout=120),
+            call("/addons/abc_netbird/info"),
             call("/addons/abc_netbird/options", {
                 "options": {"setup_key": "test-enrollment", "hostname": "rem-0022"}, "boot": "auto",
             }),
@@ -54,6 +55,36 @@ class NetbirdStatusTest(unittest.TestCase):
             hub_netbird.provision_netbird({}, "REM-0022", "abc_netbird", Mock(), fetch_settings=fetch)
         fetch.assert_called_once_with()
         supervisor.assert_any_call("/addons/abc_netbird/start", {}, timeout=45)
+
+    def test_stopped_unconfigured_addon_enrolls_and_preserves_options(self):
+        fetch = Mock(return_value={
+            "setup_key": "test-enrollment", "admin_url": "https://dashboard.example",
+            "management_url": "https://manager.example",
+        })
+        existing = {"setup_key": "", "hostname": "", "management_url": "",
+                    "rosenpass": False, "env_vars": []}
+        with patch.object(hub_netbird, "supervisor", side_effect=[
+            {"addons": [{"slug": "abc_netbird"}]}, {"state": "stopped", "options": existing}, {}, {},
+        ]) as supervisor:
+            hub_netbird.provision_netbird({}, "REM-0022", None, Mock(), fetch_settings=fetch)
+        fetch.assert_called_once_with()
+        supervisor.assert_has_calls([
+            call("/addons/abc_netbird/options", {"boot": "auto", "options": {
+                **existing, "setup_key": "test-enrollment", "hostname": "rem-0022",
+                "management_url": "https://manager.example",
+            }}),
+            call("/addons/abc_netbird/start", {}, timeout=45),
+        ])
+
+    def test_stopped_configured_addon_starts_with_existing_identity(self):
+        fetch = Mock()
+        with patch.object(hub_netbird, "supervisor", side_effect=[
+            {"addons": [{"slug": "abc_netbird"}]},
+            {"state": "stopped", "options": {"setup_key": "", "hostname": "custom-host"}}, {},
+        ]) as supervisor:
+            hub_netbird.provision_netbird({}, "REM-0022", None, Mock(), fetch_settings=fetch)
+        fetch.assert_not_called()
+        self.assertEqual(supervisor.call_args_list[-1], call("/addons/abc_netbird/start", {}, timeout=45))
 
     def test_existing_running_device_is_not_reenrolled(self):
         fetch = Mock()
