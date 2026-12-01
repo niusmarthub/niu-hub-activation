@@ -1337,11 +1337,12 @@ def tablet_loop():
 
 
 def homeassistant_bootstrap_loop():
-    from hub_bootstrap import connect_mqtt_integration, install_dashboards, install_inputs
+    from hub_bootstrap import configure_bms, connect_mqtt_integration, install_bms, install_dashboards, install_inputs
 
     root = SHARED_FILE.parent.parent
     marker = DATA_DIR / 'homeassistant_bootstrap.json'
     mqtt_ready = dashboards_ready = False
+    last_bms_status = None
     while not STOP.is_set():
         try:
             config = load_active_config()
@@ -1349,7 +1350,8 @@ def homeassistant_bootstrap_loop():
                 identity = {key: config[key] for key in ('hub_identifier', 'site_id')}
                 if load_json(marker) != identity:
                     return
-                tablet_enabled = (load_json(ADDON_OPTIONS) or {}).get('local_tablet') is True
+                addon_options = load_json(ADDON_OPTIONS) or {}
+                tablet_enabled = addon_options.get('local_tablet') is True
                 if tablet_enabled and not dashboards_ready:
                     try:
                         install_dashboards(root)
@@ -1362,7 +1364,20 @@ def homeassistant_bootstrap_loop():
                         install_inputs(root, config['device_code'])
                         mqtt_ready = True
                         diagnostic('homeassistant_bootstrap', phase='mqtt', result='ready')
-                if mqtt_ready and (dashboards_ready or not tablet_enabled):
+                bms_ready = True
+                if (config.get('site_config') or {}).get('has_solar_panels') == 1:
+                    added = install_bms(root)
+                    addresses = addon_options.get('bms_addresses') or []
+                    if added:
+                        diagnostic('homeassistant_bootstrap', phase='bms_integration',
+                                   result='redémarrage de Home Assistant requis')
+                    if addresses:
+                        bms_status = configure_bms(root, addresses)
+                        if bms_status != last_bms_status:
+                            diagnostic('homeassistant_bootstrap', phase='bms', result=bms_status)
+                            last_bms_status = bms_status
+                        bms_ready = bms_status == 'prêt'
+                if mqtt_ready and bms_ready and (dashboards_ready or not tablet_enabled):
                     return
         except Exception as exc:
             diagnostic_error('homeassistant_bootstrap_error', exc)

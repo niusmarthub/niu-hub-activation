@@ -25,7 +25,7 @@ SOLAR_KEYS = ("pv_voltage", "pv_power", "battery_voltage", "battery_temperature"
 def install_cards(root):
     directory = root / CARD_DIRECTORY
     directory.mkdir(parents=True, exist_ok=True)
-    for source in sorted(CARD_SOURCE.glob("*.js")):
+    for source in sorted((*CARD_SOURCE.glob("*.js"), *CARD_SOURCE.glob("*.LICENSE"))):
         destination = directory / source.name
         content = source.read_bytes()
         if destination.is_file() and destination.read_bytes() == content:

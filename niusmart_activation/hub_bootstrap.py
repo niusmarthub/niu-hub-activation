@@ -3,7 +3,11 @@
 import json
 import os
 import re
+import shutil
+import tempfile
 from contextlib import contextmanager
+from pathlib import Path
+from urllib.error import HTTPError
 from urllib.parse import urlsplit
 
 import websocket
@@ -19,6 +23,8 @@ DASHBOARDS = (
 TABLET_CARDS = ("toilets", "dashboard", "hub", "bottom", "schedules")
 INPUT_UNIQUE_ID = re.compile(r"[a-z0-9_-]+_n4dih32_di(0[1-9]|[12][0-9]|3[0-2])")
 DEVICE_CODE = re.compile(r"[A-Za-z0-9_-]+")
+BMS_SOURCE = Path("/usr/local/share/niu_bms_ble")
+BMS_ADDRESS = re.compile(r"(?:[0-9A-F]{2}:){5}[0-9A-F]{2}")
 
 
 class CoreCommandError(RuntimeError):
@@ -64,9 +70,13 @@ def dashboard_config(title, language):
 
 def install_dashboards(root):
     install_cards(root)
+    version = re.match(r"(\d+)\.(\d+)\.(\d+)", core_api("config").get("version", ""))
+    supports_kiosk = version and tuple(map(int, version.groups())) >= (2026, 10, 1)
     with core_dashboard_session() as call:
         resources = {urlsplit(item["url"]).path for item in call("lovelace/resources/list")}
         missing = [f"/local/niusmart/tablet/niu-{name}-card.js" for name in TABLET_CARDS]
+        if supports_kiosk and not any(path.rsplit("/", 1)[-1] == "kiosk-mode.js" for path in resources):
+            missing.append("/local/niusmart/tablet/kiosk-mode.js?v=16.0.0")
         for url in missing:
             if url not in resources:
                 call("lovelace/resources/create", url=url, res_type="module")
@@ -91,6 +101,53 @@ def install_dashboards(root):
 def config_entries(root):
     path = root / ".storage/core.config_entries"
     return json.loads(path.read_text(encoding="utf-8"))["data"]["entries"] if path.is_file() else []
+
+
+def install_bms(root, source=BMS_SOURCE):
+    target = root / "custom_components" / "bms_ble"
+    if target.exists() or target.is_symlink():
+        return False
+    target.parent.mkdir(exist_ok=True)
+    with tempfile.TemporaryDirectory(dir=target.parent) as workspace:
+        staging = Path(workspace) / "bms_ble"
+        shutil.copytree(source, staging)
+        if not target.exists() and not target.is_symlink():
+            staging.rename(target)
+    return True
+
+
+def configure_bms(root, addresses):
+    expected = {address.strip().upper() for address in addresses}
+    if not all(BMS_ADDRESS.fullmatch(address) for address in expected):
+        raise ValueError("Adresse de batterie Bluetooth invalide")
+    enrolled = {str(entry.get("unique_id")).upper() for entry in config_entries(root)
+                if entry.get("domain") == "bms_ble"}
+    for address in sorted(expected - enrolled):
+        try:
+            flow = core_api("config/config_entries/flow", b'{"handler":"bms_ble"}')
+        except HTTPError as exc:
+            if exc.code == 404:
+                exc.close()
+                return "redémarrage de Home Assistant requis"
+            raise
+        if flow.get("type") != "form" or flow.get("step_id") != "user":
+            return "batteries en attente"
+        flow_id = flow["flow_id"]
+        if not re.fullmatch(r"[A-Za-z0-9_-]+", flow_id):
+            raise RuntimeError("Identifiant de configuration BMS invalide")
+        choices = next((field.get("selector", {}).get("select", {}).get("options", [])
+                        for field in flow.get("data_schema", []) if field.get("name") == "address"), [])
+        discovered = {item["value"].upper(): item["value"] for item in choices
+                      if isinstance(item, dict) and isinstance(item.get("value"), str)}
+        flow_path = f"config/config_entries/flow/{flow_id}"
+        if address not in discovered:
+            # Close a flow that did not find the assigned battery.
+            core_api(flow_path, method="DELETE")
+            continue
+        result = core_api(flow_path, json.dumps({"address": discovered[address]}).encode())
+        if result.get("type") == "create_entry" or result.get("reason") == "already_configured":
+            enrolled.add(address)
+    return "prêt" if expected <= enrolled else "batteries en attente"
 
 
 def connect_mqtt_integration(root):
