@@ -37,6 +37,9 @@ schema:
   solar_bluetooth_address: str?
   netbird_setup_key: password?
   netbird_repository: url?
+  router_host: str?
+  router_username: str?
+  router_password: password?
 services:
   - mqtt:want
 
