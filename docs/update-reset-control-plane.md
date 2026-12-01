@@ -29,3 +29,12 @@ La fonction complète nécessite deux composants : l’extension Niu Hub Activat
 - La confirmation de réinitialisation n’est jamais acceptée depuis le portail seul : la saisie locale via la liaison NetBird est obligatoire.
 - La suppression doit être transactionnelle ou conçue avec une phase de préparation et une reprise idempotente. Ne jamais annoncer « terminé » avant vérification de l’état et accusé envoyé à NiuSmart.
 - En cas de coupure après suppression mais avant accusé, le hub doit pouvoir reprendre l’envoi de son résultat sans réactiver son ancienne configuration.
+
+## Ordre de validation et de déploiement
+
+1. Terminer l’extension et le raccordement du portail, sans modifier les unités.
+2. Installer et valider la version candidate sur REM-0022. Vérifier le fonctionnement courant, puis tester le cycle complet de réinitialisation, désactivation côté portail, génération d’un nouveau code et réactivation.
+3. Comparer la configuration et la sauvegarde de REM-0021 avec les changements prévus. N’autoriser sa mise à jour que si le précontrôle confirme la compatibilité.
+4. Après réussite sur les deux unités, préparer la mise à jour des autres hubs; garder une confirmation explicite avant le lancement de chaque unité.
+
+Le passage à l’étape suivante dépend du résultat observé de l’étape précédente. Une erreur arrête le déploiement de l’unité concernée et reste visible dans l’historique NiuSmart.
