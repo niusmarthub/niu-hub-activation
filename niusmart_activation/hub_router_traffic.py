@@ -4,6 +4,7 @@ Counters are totals for the selected router interface. Never send router
 credentials to NiuSmart. State is persisted in /data across add-on restarts.
 """
 import http.cookiejar
+from ipaddress import IPv4Address, IPv4Network
 import json
 import os
 from pathlib import Path
@@ -14,6 +15,8 @@ import urllib.parse
 import urllib.request
 
 CONFIG_PATH = Path(os.environ.get("NIU_ROUTER_CONFIG", "/homeassistant/niusmart/router_config.json"))
+OPTIONS_PATH = Path("/data/options.json")
+DEFAULT_HOST = "192.168.1.1"
 STATE_PATH = Path(os.environ.get("NIU_ROUTER_USAGE_STATE", "/data/qx210_traffic.json"))
 LEGACY_INTERFACE = "eth0"
 CELLULAR_INTERFACE = "wwan0"
@@ -26,24 +29,64 @@ _lock = threading.Lock()
 _status = {"status": "waiting"}
 
 
+class RouterConfigurationError(ValueError):
+    """A non-sensitive configuration error that can be shown in the dashboard."""
+
+
+def _router_config():
+    try:
+        options = json.loads(OPTIONS_PATH.read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        options = {}
+    except (json.JSONDecodeError, UnicodeDecodeError):
+        raise RouterConfigurationError("invalid_configuration") from None
+    if not isinstance(options, dict):
+        raise RouterConfigurationError("invalid_configuration")
+
+    host = options.get("router_host")
+    username = options.get("router_username")
+    password = options.get("router_password")
+    if host or username or password:
+        host = host or DEFAULT_HOST
+    else:
+        try:
+            legacy = json.loads(CONFIG_PATH.read_text(encoding="utf-8"))
+        except FileNotFoundError:
+            raise RouterConfigurationError("not_configured") from None
+        except (json.JSONDecodeError, UnicodeDecodeError):
+            raise RouterConfigurationError("invalid_configuration") from None
+        if not isinstance(legacy, dict):
+            raise RouterConfigurationError("invalid_configuration")
+        host, username, password = (legacy.get(key) for key in ("host", "username", "password"))
+
+    if not all(isinstance(value, str) and value for value in (host, username, password)):
+        raise RouterConfigurationError("incomplete_configuration")
+    try:
+        return str(IPv4Address(host.strip())), username, password
+    except ValueError:
+        raise RouterConfigurationError("invalid_configuration") from None
+
+
 def _request(opener, url, data=None):
     req = urllib.request.Request(url, data=data, headers={"User-Agent": "NiuHubActivation/traffic"})
     with opener.open(req, timeout=12) as response:
         return response.read(1024 * 1024)
 
 
-def read_counters(interface=LEGACY_INTERFACE):
-    cfg = json.loads(CONFIG_PATH.read_text(encoding="utf-8"))
-    host = str(cfg["host"]).strip()
-    if not host or any(ch not in "0123456789." for ch in host):
-        raise ValueError("Router host must be an IPv4 address")
-    username, password = cfg["username"], cfg["password"]
-    if not isinstance(username, str) or not isinstance(password, str) or not username or not password:
-        raise ValueError("Missing router credentials")
+def _router_session():
+    host, username, password = _router_config()
     base = "http://" + host + "/cgi-bin/luci/"
-    opener = urllib.request.build_opener(urllib.request.HTTPCookieProcessor(http.cookiejar.CookieJar()))
+    opener = urllib.request.build_opener(
+        urllib.request.ProxyHandler({}),
+        urllib.request.HTTPCookieProcessor(http.cookiejar.CookieJar()),
+    )
     payload = urllib.parse.urlencode({"luci_username": username, "luci_password": password}).encode()
     _request(opener, base, payload)
+    return opener, base
+
+
+def read_counters(interface=LEGACY_INTERFACE):
+    opener, base = _router_session()
     raw = _request(opener, base + "admin/status/realtime/bandwidth_status/" + interface)
     readings = json.loads(raw)
     if not isinstance(readings, list) or not readings:
@@ -60,17 +103,7 @@ def read_counters(interface=LEGACY_INTERFACE):
 
 def read_dhcp_leases(*, detailed=False):
     """Read QX210 DHCP IPv4 leases using the same authenticated LuCI session."""
-    from ipaddress import IPv4Address, IPv4Network
-    cfg = json.loads(CONFIG_PATH.read_text(encoding="utf-8"))
-    host = str(cfg["host"]).strip()
-    IPv4Address(host)
-    username, password = cfg["username"], cfg["password"]
-    if not isinstance(username, str) or not isinstance(password, str) or not username or not password:
-        raise ValueError("Missing router credentials")
-    base = "http://" + host + "/cgi-bin/luci/"
-    opener = urllib.request.build_opener(urllib.request.HTTPCookieProcessor(http.cookiejar.CookieJar()))
-    payload = urllib.parse.urlencode({"luci_username": username, "luci_password": password}).encode()
-    _request(opener, base, payload)
+    opener, base = _router_session()
     raw = _request(opener, base + "admin/status/overview?status=1")
     response = json.loads(raw)
     leases = response.get("leases") if isinstance(response, dict) else None
@@ -148,7 +181,8 @@ def polling_loop(stop_event):
             result = sample(CELLULAR_INTERFACE)
         except Exception as exc:
             result = {"status": "unavailable", "interface": CELLULAR_INTERFACE,
-                      "error": type(exc).__name__, "source": "QX210 LuCI"}
+                      "error": str(exc) if isinstance(exc, RouterConfigurationError) else type(exc).__name__,
+                      "source": "QX210 LuCI"}
         with _lock:
             _status = result
         stop_event.wait(INTERVAL)
