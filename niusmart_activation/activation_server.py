@@ -1333,16 +1333,25 @@ def tablet_loop():
 
 
 def homeassistant_automations_loop():
-    from hub_automations import provision_automations
+    from hub_automations import provision_automations, provision_shell_commands
 
     pending = DATA_DIR / 'automation_reload_pending.json'
+    previous = None
     while not STOP.is_set():
         try:
             config = load_active_config()
             if validate_identity_for_sync(config) and not PENDING_FILE.exists():
-                result = provision_automations(SHARED_FILE.parent.parent, pending, write_json_atomic)
-                diagnostic('homeassistant_automations', result=result)
-                return
+                root = SHARED_FILE.parent.parent
+                commands = provision_shell_commands(root)
+                if commands != previous:
+                    diagnostic('homeassistant_shell_commands', result=commands)
+                    previous = commands
+                if commands == 'prêt':
+                    result = provision_automations(root, pending, write_json_atomic)
+                    diagnostic('homeassistant_automations', result=result)
+                    return
+                if commands == 'configuration personnalisée':
+                    return
         except Exception as exc:
             diagnostic_error('homeassistant_automations_error', exc)
         STOP.wait(60)

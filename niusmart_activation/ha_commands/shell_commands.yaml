@@ -1,0 +1,4 @@
+niusmart_poll_command: python3 /config/niusmart/niu_poll_command.py
+niusmart_schedule_pull: python3 /config/niusmart/niu_schedule_agent.py pull
+niusmart_schedule_due: python3 /config/niusmart/niu_schedule_agent.py due
+niusmart_schedule_ack: "python3 /config/niusmart/niu_schedule_agent.py ack {{ entity_id }} {{ event_id }}"

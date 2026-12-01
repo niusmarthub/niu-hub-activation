@@ -7,12 +7,55 @@ import yaml
 
 import hub_automations as automations
 
+COMMAND_ASSETS = automations.TEMPLATE.parent / "ha_commands"
+
 
 def save_pending(path, data):
     path.touch()
 
 
 class HubAutomationsTest(unittest.TestCase):
+    def test_missing_shell_actions_are_installed_with_their_scripts(self):
+        with tempfile.TemporaryDirectory() as directory, patch.object(automations, "core_api") as api:
+            root = Path(directory)
+            configuration = root / "configuration.yaml"
+            starting = "# Configuration locale\nautomation: !include automations.yaml\n"
+            configuration.write_text(starting)
+            api.return_value = []
+            result = automations.provision_shell_commands(root, COMMAND_ASSETS)
+            self.assertEqual(result, "redémarrage de Home Assistant requis")
+            installed = configuration.read_text()
+            self.assertTrue(installed.startswith(starting))
+            commands = automations.mapping(yaml.compose(installed))["shell_command"]
+            names = set(automations.mapping(commands))
+            self.assertEqual(names, {"niusmart_poll_command", "niusmart_schedule_pull",
+                                     "niusmart_schedule_due", "niusmart_schedule_ack"})
+            for name in automations.COMMAND_FILES:
+                self.assertEqual((root / "niusmart" / name).read_bytes(), (COMMAND_ASSETS / name).read_bytes())
+            api.return_value = [{"domain": "shell_command", "services": dict.fromkeys(names, {})}]
+            self.assertEqual(automations.provision_shell_commands(root, COMMAND_ASSETS), "prêt")
+            self.assertEqual(configuration.read_text(), installed)
+
+    def test_reload_additions_to_existing_shell_command_include(self):
+        with tempfile.TemporaryDirectory() as directory, patch.object(automations, "core_api") as api:
+            root = Path(directory)
+            configuration = root / "configuration.yaml"
+            configuration.write_text("shell_command: !include shell.yaml\n")
+            target = root / "shell.yaml"
+            target.write_text("local: echo hi\nniusmart_poll_command: python3 /config/custom_poll.py\n")
+            names = yaml.safe_load((COMMAND_ASSETS / "shell_commands.yaml").read_text())
+            api.side_effect = [
+                [{"domain": "shell_command", "services": {"local": {}, "reload": {}}}],
+                None,
+                [{"domain": "shell_command", "services": dict.fromkeys(names, {})}],
+            ]
+            self.assertEqual(automations.provision_shell_commands(root, COMMAND_ASSETS), "prêt")
+            api.assert_any_call("services/shell_command/reload", b"{}")
+            commands = yaml.safe_load(target.read_text())
+            self.assertEqual(commands["local"], "echo hi")
+            self.assertEqual(commands["niusmart_poll_command"], "python3 /config/custom_poll.py")
+            self.assertTrue(names.keys() <= commands.keys())
+
     def test_merge_preserves_existing_automation_and_is_idempotent(self):
         defaults = yaml.safe_load(automations.TEMPLATE.read_text())
         custom = {"id": defaults[0]["id"], "alias": "Version locale", "initial_state": True}
