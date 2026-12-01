@@ -1,4 +1,5 @@
 """NetBird status tests without Supervisor or network access."""
+import io
 import json
 import unittest
 from urllib.error import HTTPError
@@ -8,6 +9,20 @@ import hub_netbird
 
 
 class NetbirdStatusTest(unittest.TestCase):
+    def test_supervisor_http_errors_report_phase_without_response_body(self):
+        for endpoint, phase in (("options", "configure"), ("start", "start")):
+            with self.subTest(endpoint=endpoint):
+                path = f"/addons/test_netbird/{endpoint}"
+                body = io.BytesIO(b"private supervisor details")
+                rejected = HTTPError("http://supervisor" + path, 400, "Bad Request", {}, body)
+                with patch.dict(hub_netbird.os.environ, {"SUPERVISOR_TOKEN": "test-token"}), patch.object(
+                    hub_netbird.urllib.request, "urlopen", side_effect=rejected
+                ), self.assertRaises(hub_netbird.NetBirdSupervisorHTTPError) as error:
+                    hub_netbird.netbird_supervisor(path, {})
+                self.assertEqual((error.exception.phase, error.exception.status), (phase, 400))
+                self.assertNotIn("private supervisor details", str(error.exception))
+                self.assertTrue(body.closed)
+
     def test_tunnel_ip_detected(self):
         payload = json.dumps([{"flags": ["UP"], "addr_info": [{"family": "inet", "scope": "global", "local": "100.64.1.2"}]}])
         with patch.object(hub_netbird.subprocess, "check_output", return_value=payload):

@@ -1490,7 +1490,7 @@ def fetch_netbird_enrollment(config):
 
 
 def netbird_loop():
-    from hub_netbird import provision_netbird
+    from hub_netbird import NetBirdSupervisorHTTPError, provision_netbird
 
     global NETBIRD_STATUS
     while not STOP.is_set():
@@ -1517,6 +1517,9 @@ def netbird_loop():
                     settings, config['device_code'], pending.get('slug'), save_pending,
                     fetch_settings=lambda: fetch_netbird_enrollment(config),
                 )
+        except NetBirdSupervisorHTTPError as exc:
+            NETBIRD_STATUS = str(exc)
+            diagnostic('netbird_error', phase=exc.phase, http=exc.status, message=NETBIRD_STATUS)
         except Exception as exc:
             NETBIRD_STATUS = 'Vérification ou installation indisponible'
             diagnostic_error('netbird_error', exc)
