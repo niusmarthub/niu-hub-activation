@@ -61,13 +61,55 @@ class HubAutomationsTest(unittest.TestCase):
         custom = {"id": defaults[0]["id"], "alias": "Version locale", "initial_state": True}
         for existing in (yaml.safe_dump([custom]) + "...\n", yaml.safe_dump([custom], default_flow_style=True)):
             with self.subTest(existing=existing):
-                provided, count = automations.merge_automations(existing, defaults)
-                self.assertEqual(count, 4)
+                provided, added, migrated = automations.merge_automations(existing, defaults)
+                self.assertEqual((added, migrated), (4, 0))
                 result = yaml.safe_load(provided)
                 self.assertEqual(len(result), 5)
                 self.assertIn(custom, result)
-                self.assertEqual(sum(item["initial_state"] is False for item in result), 4)
-                self.assertEqual(automations.merge_automations(provided, defaults), (provided, 0))
+                self.assertTrue(all(item["initial_state"] is True for item in result))
+                self.assertEqual(automations.merge_automations(provided, defaults), (provided, 0, 0))
+
+    def test_migrates_unchanged_049_automations_without_enabling_custom_ones(self):
+        defaults = yaml.safe_load(automations.TEMPLATE.read_text())
+        previous = [dict(item, initial_state=False) for item in defaults]
+        previous[-1]["description"] = "Adaptée sur le site"
+        for flow_style in (False, True):
+            with self.subTest(flow_style=flow_style):
+                source = yaml.safe_dump(previous, default_flow_style=flow_style)
+                result, added, migrated = automations.merge_automations(source, defaults)
+                self.assertEqual((added, migrated), (0, 4))
+                self.assertEqual(result, source.replace("initial_state: false", "initial_state: true", 4))
+                self.assertEqual(yaml.safe_load(result)[-1], previous[-1])
+                self.assertEqual(automations.merge_automations(result, defaults), (result, 0, 0))
+
+    def test_provision_reloads_after_migrating_without_new_automations(self):
+        with tempfile.TemporaryDirectory() as directory, patch.object(automations, "core_api") as reload:
+            root = Path(directory)
+            (root / "configuration.yaml").write_text("automation: !include automations.yaml\n")
+            target = root / "automations.yaml"
+            defaults = yaml.safe_load(automations.TEMPLATE.read_text())
+            target.write_text(yaml.safe_dump([dict(item, initial_state=False) for item in defaults]))
+            pending = root / "reload.json"
+            self.assertEqual(automations.provision_automations(root, pending, save_pending),
+                             "0 ajoutée(s), 5 corrigée(s)")
+            self.assertTrue(all(item["initial_state"] for item in yaml.safe_load(target.read_text())))
+            self.assertFalse(pending.exists())
+            reload.assert_called_once_with("services/automation/reload", b"{}")
+
+    def test_provision_rejects_a_split_niusmart_id_and_alias(self):
+        with tempfile.TemporaryDirectory() as directory, patch.object(automations, "core_api") as reload:
+            root = Path(directory)
+            (root / "configuration.yaml").write_text("automation: !include automations.yaml\n")
+            target = root / "automations.yaml"
+            default = yaml.safe_load(automations.TEMPLATE.read_text())[0]
+            source = yaml.safe_dump([dict(default, alias="Version locale"), dict(default, id="copie")])
+            target.write_text(source)
+            pending = root / "reload.json"
+            with self.assertRaisesRegex(ValueError, "Conflit d’identifiant ou de nom"):
+                automations.provision_automations(root, pending, save_pending)
+            self.assertEqual(target.read_text(), source)
+            self.assertFalse(pending.exists())
+            reload.assert_not_called()
 
     def test_provision_retries_reload_without_rewriting_automations(self):
         with tempfile.TemporaryDirectory() as directory, patch.object(automations, "core_api") as reload:

@@ -12,6 +12,7 @@ RUN apk add --no-cache ca-certificates iproute2 \
     && pip install --no-cache-dir websocket-client==1.8.0 tinytuya==1.21.1 paho-mqtt==2.1.0 PyYAML==6.0.2 bleak==1.1.1 \
     && apk del .build-deps
 COPY activation_server.py /usr/local/bin/activation_server.py
+COPY config.yaml /usr/local/bin/config.yaml
 COPY tuya_discovery.py /usr/local/bin/tuya_discovery.py
 COPY tuya_inventory.py /usr/local/bin/tuya_inventory.py
 COPY hub_netbird.py hub_modules.py hub_mqtt.py hub_solar.py hub_dashboard.html /usr/local/bin/

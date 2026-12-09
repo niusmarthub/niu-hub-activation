@@ -56,11 +56,13 @@ import os
 import re
 import secrets
 import ssl
+import subprocess
 import tempfile
 import time
 import urllib.error
 import urllib.parse
 import urllib.request
+import yaml
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -78,6 +80,7 @@ IDENTIFIER_FILE = DATA_DIR / 'hub_identifier'
 LOGO_FILE = Path(__file__).with_name('logo.png')
 ICON_FILE = Path(__file__).with_name('icon.png')
 DASHBOARD_FILE = Path(__file__).with_name('hub_dashboard.html')
+ADDON_VERSION = yaml.safe_load(Path(__file__).with_name('config.yaml').read_text(encoding='utf-8'))['version']
 NETBIRD_PENDING_FILE = DATA_DIR / 'netbird_pending.json'
 ADDON_OPTIONS = Path('/data/options.json')
 
@@ -116,6 +119,7 @@ SOLAR_DIAGNOSTICS = {"installation": "pending", "registres": []}
 NETBIRD_STATUS = 'Vérification en attente'
 MQTT_BROKER_STATUS = 'pending'
 CLIMATE_STATUS = {'installation': 'pending', 'mqtt_entities': None}
+CAN_STATUS = {}
 CODE_PATTERN = re.compile(r'^[A-F0-9]{4}(?:-[A-F0-9]{4}){3}$')
 IDENTIFIER_PATTERN = re.compile(r'^niu-[a-f0-9]{32}$')
 
@@ -312,6 +316,29 @@ def is_nonblank(value):
     return isinstance(value, str) and bool(value.strip())
 
 
+def hub_serial(*, create=False):
+    path = DATA_DIR / 'hardware_serial.json'
+    record = load_json(path)
+    serial = record.get('serial') if isinstance(record, dict) else None
+    if isinstance(serial, str) and re.fullmatch(r'NIUHUB[A-Z]{8}', serial):
+        return serial
+    if create and not path.exists() and not path.is_symlink():
+        serial = 'NIUHUB' + ''.join(secrets.choice('ABCDEFGHIJKLMNOPQRSTUVWXYZ') for _ in range(8))
+        write_json_atomic(path, {'serial': serial})
+        return serial
+    return None
+
+
+def report_hub_inventory(config, serial):
+    api({
+        'site_id': config['site_id'],
+        'hub_identifier': config['hub_identifier'],
+        'api_key': config['api_key'],
+        'hub_serial': serial,
+        'addon_version': ADDON_VERSION,
+    }, endpoint(config, 'hub_inventory_api.php'), timeout=5)
+
+
 def validate_base_url(value):
     """Accepte uniquement une URL HTTPS sans identifiants ni query/fragment."""
     if not isinstance(value, str) or not value or len(value) > 512:
@@ -434,14 +461,14 @@ def identifier():
     return value
 
 
-def api(payload, url=ACTIVATION_URL):
+def api(payload, url=ACTIVATION_URL, *, timeout=15):
     data = json.dumps(payload).encode('utf-8')
     request = urllib.request.Request(
         url, data=data,
         headers={'Content-Type':'application/json', 'Accept':'application/json'},
         method='POST',
     )
-    with urllib.request.urlopen(request, timeout=15, context=ssl.create_default_context()) as response:
+    with urllib.request.urlopen(request, timeout=timeout, context=ssl.create_default_context()) as response:
         result = json.load(response)
     if not isinstance(result, dict) or result.get('success') is not True:
         raise RuntimeError('Reponse serveur invalide')
@@ -608,6 +635,12 @@ def synchronize():
         ensure_backup_after_authenticated_update(config)
         if response.get('status') in ('ok', 'update'):
             try:
+                serial = hub_serial(create=True)
+                if serial is not None:
+                    report_hub_inventory(config, serial)
+            except (OSError, RuntimeError, ValueError) as exc:
+                diagnostic_error('hub_inventory_error', exc)
+            try:
                 write_json_atomic(DATA_DIR / 'last_niusmart_sync.json', {
                     'hub_identifier': config['hub_identifier'],
                     'site_id': config['site_id'],
@@ -657,6 +690,7 @@ def confirm_pending():
         if existing != make_backup(config):
             raise RuntimeError('Backup existant different; intervention requise')
     write_json_atomic(BACKUP_FILE, make_backup(config))
+    hub_serial(create=True)
     if pending.get('initialize_homeassistant') is True:
         write_json_atomic(DATA_DIR / 'homeassistant_bootstrap.json', {
             'hub_identifier': config['hub_identifier'], 'site_id': config['site_id'],
@@ -1281,8 +1315,9 @@ def batch_sync_loop():
 
 
 def can_watchdog_loop():
-    from hub_can_watchdog import check_can1
+    from hub_can_watchdog import can_diagnostics, check_can1
 
+    global CAN_STATUS
     next_check = 0
     startup_recheck = True
     while not STOP.is_set():
@@ -1303,6 +1338,11 @@ def can_watchdog_loop():
                 # The older Niu CAN integration can cycle the link during startup.
                 next_check = time.monotonic() + (30 if startup_recheck else 2 * 60 * 60)
                 startup_recheck = False
+        if validate_identity_for_sync(config) and not PENDING_FILE.exists():
+            try:
+                CAN_STATUS = can_diagnostics()
+            except (OSError, subprocess.SubprocessError, ValueError, TypeError, KeyError):
+                CAN_STATUS = {'can0': {'status': 'unavailable'}, 'can1': {'status': 'unavailable'}}
         STOP.wait(FEATURE_STATE_REFRESH)
 
 
@@ -1385,7 +1425,7 @@ def homeassistant_bootstrap_loop():
 
 
 def homeassistant_automations_loop():
-    from hub_automations import provision_automations, provision_shell_commands
+    from hub_automations import AutomationConflictError, provision_automations, provision_shell_commands
 
     pending = DATA_DIR / 'automation_reload_pending.json'
     previous = None
@@ -1404,6 +1444,9 @@ def homeassistant_automations_loop():
                     return
                 if commands == 'configuration personnalisée':
                     return
+        except AutomationConflictError as exc:
+            diagnostic('homeassistant_automations_error', result='conflit', message=str(exc))
+            return
         except Exception as exc:
             diagnostic_error('homeassistant_automations_error', exc)
         STOP.wait(60)
@@ -1607,6 +1650,7 @@ def dashboard_status():
     activated = validate_identity_for_sync(config) and not pending
     status = {
         'activated': activated,
+        'hub_serial': hub_serial(),
         'pending': pending,
         'recovery_needed': not activated and not pending and (
             (SHARED_FILE.exists() and not is_activation_template(load_json(SHARED_FILE)))
@@ -1634,6 +1678,7 @@ def dashboard_status():
             'solar': SOLAR_STATUS,
             'solar_diagnostics': SOLAR_DIAGNOSTICS,
             'climate': CLIMATE_STATUS,
+            'can': CAN_STATUS,
             'mqtt_broker': MQTT_BROKER_STATUS,
             'discovery': DISCOVERY_STATUS,
             'discovery_enabled': TUYA_DISCOVERY_ENABLED,

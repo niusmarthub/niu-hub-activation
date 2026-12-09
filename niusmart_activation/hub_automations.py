@@ -17,6 +17,10 @@ COMMAND_FILES = ("niu_poll_command.py", "niu_schedule_agent.py")
 YAML_SEQUENCE = "tag:yaml.org,2002:seq"
 
 
+class AutomationConflictError(ValueError):
+    """Multiple installed entries claim a bundled automation."""
+
+
 def mapping(node):
     if isinstance(node, yaml.MappingNode):
         return {key.value: value for key, value in node.value if isinstance(key, yaml.ScalarNode)}
@@ -28,33 +32,71 @@ def merge_automations(source, defaults):
     if current is not None and (not isinstance(current, yaml.SequenceNode) or current.tag != YAML_SEQUENCE):
         raise ValueError("automations.yaml doit contenir une liste YAML")
     existing = [mapping(item) for item in current.value] if current is not None else []
-    ids = {item["id"].value for item in existing if isinstance(item.get("id"), yaml.ScalarNode)}
-    aliases = {item["alias"].value for item in existing if isinstance(item.get("alias"), yaml.ScalarNode)}
-    missing = [item for item in defaults if item["id"] not in ids and item["alias"] not in aliases]
-    if not missing:
-        return source, 0
+    identities = [
+        (getattr(item.get("id"), "value", None), getattr(item.get("alias"), "value", None))
+        for item in existing
+    ]
+    missing = []
+    claimed = set()
+    for default in defaults:
+        matches = [index for index, (identifier, alias) in enumerate(identities)
+                   if identifier == default["id"] or alias == default["alias"]]
+        if len(matches) > 1 or any(index in claimed for index in matches):
+            raise AutomationConflictError(f"Conflit d’identifiant ou de nom pour {default['alias']}")
+        if matches:
+            claimed.update(matches)
+        else:
+            missing.append(default)
 
-    newline = "\r\n" if "\r\n" in source else "\n"
+    legacy_defaults = {item["id"]: dict(item, initial_state=False) for item in defaults}
+    replacements = set()
+    for node, item in zip(current.value if current is not None else (), existing):
+        identifier = item.get("id")
+        state = item.get("initial_state")
+        if not isinstance(identifier, yaml.ScalarNode) or not isinstance(state, yaml.ScalarNode):
+            continue
+        legacy = legacy_defaults.get(identifier.value)
+        if legacy is None or state.value.lower() != "false":
+            continue
+        start, end = state.start_mark.index, state.end_mark.index
+        if source[start:end].lower() != "false":
+            continue
+        try:
+            unchanged = yaml.safe_load(yaml.serialize(node)) == legacy
+        except yaml.YAMLError:
+            continue
+        if unchanged:
+            replacements.add((start, end))
+
+    # Keep the formatting and comments from the installed file.
+    updated = source
+    for start, end in sorted(replacements, reverse=True):
+        updated = updated[:start] + "true" + updated[end:]
+    if not missing:
+        yaml.compose(updated)
+        return updated, 0, len(replacements)
+
+    newline = "\r\n" if "\r\n" in updated else "\n"
     if existing and current.flow_style:
         # Keep the existing entries and any flow comments, including a trailing comma.
         position = current.start_mark.index + 1
         items = ", ".join(json.dumps(item, ensure_ascii=False) for item in missing)
-        updated = source[:position] + items + ", " + source[position:]
+        updated = updated[:position] + items + ", " + updated[position:]
     else:
         if current is not None and current.flow_style:
-            source = source[:current.start_mark.index] + source[current.end_mark.index:]
+            updated = updated[:current.start_mark.index] + updated[current.end_mark.index:]
         width = current.start_mark.column if existing else 0
         block = indent(yaml.safe_dump(missing, allow_unicode=True, sort_keys=False), " " * width)
-        position = len(source)
-        for token in yaml.scan(source):
+        position = len(updated)
+        for token in yaml.scan(updated):
             if isinstance(token, yaml.DocumentEndToken):
                 position = token.start_mark.index
                 break
-        before, after = source[:position], source[position:]
+        before, after = updated[:position], updated[position:]
         prefix = newline if before and not before.endswith("\n") else ""
         updated = before + prefix + block.replace("\n", newline) + after
     yaml.compose(updated)
-    return updated, len(missing)
+    return updated, len(missing), len(replacements)
 
 
 def append_yaml(source, block):
@@ -174,8 +216,8 @@ def provision_automations(root, pending, write_pending):
     original = path.read_bytes() if path.exists() else None
     source = original.decode("utf-8") if original is not None else ""
     defaults = yaml.safe_load(TEMPLATE.read_text(encoding="utf-8"))
-    updated, count = merge_automations(source, defaults)
-    if count:
+    updated, added, migrated = merge_automations(source, defaults)
+    if updated != source:
         permissions = path.stat() if original is not None else configuration.stat()
         with tempfile.NamedTemporaryFile(dir=root, delete=False) as temporary:
             candidate = Path(temporary.name)
@@ -194,4 +236,6 @@ def provision_automations(root, pending, write_pending):
     if pending.is_file():
         core_api("services/automation/reload", b"{}")
         pending.unlink(missing_ok=True)
-    return f"{count} ajoutée(s)" if count else "déjà présentes"
+    if added or migrated:
+        return f"{added} ajoutée(s), {migrated} corrigée(s)"
+    return "déjà présentes"

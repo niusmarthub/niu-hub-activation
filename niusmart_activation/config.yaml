@@ -1,5 +1,5 @@
 name: "Niu Hub Activation"
-version: "0.4.9"
+version: "0.4.10"
 slug: "niu_activation"
 # Image multiarchitecture construite et publiee par GitHub Actions.
 # Le Supervisor telecharge la version correspondante au lieu de compiler sur le hub.
@@ -37,6 +37,9 @@ schema:
   solar_bluetooth_address: str?
   netbird_setup_key: password?
   netbird_repository: url?
+  router_host: str?
+  router_username: str?
+  router_password: password?
 services:
   - mqtt:want
 

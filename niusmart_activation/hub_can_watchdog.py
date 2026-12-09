@@ -4,6 +4,28 @@ import json
 import subprocess
 
 
+def can_diagnostics():
+    result = subprocess.run(
+        ["ip", "-j", "-d", "link", "show", "type", "can"],
+        check=True, capture_output=True, text=True, timeout=5,
+    )
+    links = {link["ifname"]: link for link in json.loads(result.stdout)}
+    diagnostics = {}
+    for name in ("can0", "can1"):
+        link = links.get(name)
+        if link is None:
+            diagnostics[name] = {"status": "missing"}
+            continue
+        interface = link.get("linkinfo", {}).get("info_data", {})
+        bitrate = interface.get("bittiming", {}).get("bitrate")
+        diagnostics[name] = {
+            "status": "up" if "UP" in link.get("flags", []) else "down",
+            "bitrate": bitrate if type(bitrate) is int and bitrate > 0 else None,
+            "bus_state": interface.get("state"),
+        }
+    return diagnostics
+
+
 def can_link():
     result = subprocess.run(
         ["ip", "-j", "-d", "link", "show", "dev", "can1"],

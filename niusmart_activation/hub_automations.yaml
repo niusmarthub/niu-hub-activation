@@ -1,5 +1,5 @@
 - id: '1789430451795'
-  initial_state: false
+  initial_state: true
   alias: NiuSmart - Réception des commandes
   description: Reçoit les commandes du portail NiuSmart et contrôle les appareils
     dans Home Assistant.
@@ -66,7 +66,7 @@
   mode: queued
   max: 20
 - id: niusmart_schedule_sync
-  initial_state: false
+  initial_state: true
   alias: NiuSmart - Synchroniser les horaires
   description: Télécharge une copie locale; garde la précédente en cas de panne Internet.
   triggers:
@@ -79,7 +79,7 @@
   - action: shell_command.niusmart_schedule_pull
   mode: single
 - id: niusmart_schedule_local_execution
-  initial_state: false
+  initial_state: true
   alias: NiuSmart - Exécuter les horaires locaux
   description: Exécute seulement la dernière transition prévue pour chaque relais.
   triggers:
@@ -117,7 +117,7 @@
           error: true
   mode: single
 - id: '1789432046657'
-  initial_state: false
+  initial_state: true
   alias: NiuSmart - Vérification des commandes
   description: Vérifie automatiquement les commandes provenant du portail NiuSmart.
   triggers:
@@ -128,7 +128,7 @@
   - action: shell_command.niusmart_poll_command
   mode: single
 - id: '1790738523516'
-  initial_state: false
+  initial_state: true
   alias: NiuSmart - Synchronisation Dometic
   description: Synchronisation Dometic R1/R2 et Power Fail vers NiuSmart
   triggers:

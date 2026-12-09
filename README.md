@@ -2,6 +2,13 @@
 
 Ce dépôt contient l’add-on Home Assistant et ses tests Python. Les fichiers cPanel de la version 0.4.2 sont livrés séparément.
 
+## Version 0.4.10
+
+- Active au démarrage les automatisations NiuSmart livrées avec l’add-on. La migration corrige le modèle 0.4.9 et détecte les conflits de nom ou d’identifiant.
+- Affiche les diagnostics LuCI, SIM, trafic cellulaire et ports CAN dans la page locale.
+- Attribue aux hubs un numéro de série au format `NIUHUB` suivi de huit lettres majuscules. Un hub déjà activé reçoit son numéro à la prochaine synchronisation réussie.
+- Les fichiers cPanel ajoutent la consultation de la version installée et du numéro du hub ainsi que la saisie du numéro de série de l’unité et de son numéro Intertek, réservée à root.
+
 ## Version 0.4.2
 
 - L’activation et les clés sont liées au site attribué par NiuSmart. Les événements conservés localement restent liés au site et à l’identité du Hub, y compris après une rotation de clé.
@@ -17,6 +24,7 @@ Ce dépôt contient l’add-on Home Assistant et ses tests Python. Les fichiers 
 - Archivage : avant remplacement, copie binaire verifiee dans `/homeassistant/niusmart/archive/hub_hub_config.json` (une seule archive tournante). **L'archive manuelle n'est jamais modifiee.**
 - Rotation : `key-update.php` conserve les etapes check/commit/ack. La rotation n'est pas une synchronisation ordinaire.
 - Une fois le hub activé, le Supervisor détecte et démarre NetBird. Pour une installation neuve, Niu Hub utilise la clé fournie à l’activation, celle de la section `netbird` ou l’option `netbird_setup_key` de l’add-on. L’option `netbird_repository` permet de choisir le dépôt. Le démarrage du client et sa connexion au réseau NetBird sont deux états distincts.
+- Pour configurer la lecture du QX210, ouvrir **Paramètres → Applications → Niu Hub Activation → Configuration**, afficher les options facultatives et saisir `router_username` et `router_password`. L’adresse `router_host` est facultative et utilise `192.168.1.1` par défaut. En l’absence de réglages du routeur dans ces options, l’add-on lit le fichier local `/config/niusmart/router_config.json` s’il existe. Les identifiants LuCI restent sur le hub.
 - Le tableau de bord affiche les options NiuSmart et les datapoints reçus ou lus localement. Le suivi de l’énergie publie les mesures de tous les modules dont la description indique un statut électrique, une unité et une échelle. Le profil PJ1103B fournit ces informations lorsqu’elles manquent pour ce produit. NiuSmart associe ensuite les statuts aux fonctions du site.
 
 ## 0.3.21 — mesures solaires validées sur REM-0021

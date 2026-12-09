@@ -43,6 +43,7 @@ class ActivationTest(unittest.TestCase):
         for name in ('DATA_DIR', 'CONFIG_FILE', 'BACKUP_FILE', 'PENDING_FILE', 'ROTATION_FILE', 'IDENTIFIER_FILE', 'SHARED_FILE', 'SHARED_ARCHIVE', 'api'):
             self.orig[name] = getattr(hub, name)
         self.addCleanup(self.restore)
+        self.inventory_report = self.enterContext(patch.object(hub, 'report_hub_inventory'))
         path = Path(self.tmp.name)
         hub.DATA_DIR = path
         hub.CONFIG_FILE = path / 'hub_config.json'
@@ -91,6 +92,30 @@ class ActivationTest(unittest.TestCase):
                 with self.assertRaises(OSError):
                     hub.synchronize()
             self.assertEqual(hub.dashboard_status()["last_niusmart_sync"], saved["last_niusmart_sync"])
+
+    def test_first_confirmed_activation_assigns_a_serial_that_outlives_activation(self):
+        self.put_config()
+        hub.write_json_atomic(hub.PENDING_FILE, {"activation_id": 3})
+        with patch.object(hub, "request_discovery"):
+            hub.api = lambda *_: {"status": "pending", "site_id": 2}
+            with self.assertRaises(RuntimeError):
+                hub.confirm_pending()
+            self.assertIsNone(hub.dashboard_status()["hub_serial"])
+            hub.api = lambda *_: {"status": "redeemed", "site_id": 2}
+            self.assertTrue(hub.confirm_pending())
+
+        serial = hub.dashboard_status()["hub_serial"]
+        self.assertRegex(serial, r"^NIUHUB[A-Z]{8}$")
+        with patch.object(hub, "api", return_value={"status": "ok", "changes": {}}) as update:
+            hub.synchronize()
+            self.assertNotIn("hub_serial", update.call_args.args[0])
+        self.inventory_report.assert_called_once_with(CONFIG, serial)
+
+        for path in (hub.SHARED_FILE, hub.BACKUP_FILE, hub.IDENTIFIER_FILE):
+            path.unlink()
+        status = hub.dashboard_status()
+        self.assertFalse(status["activated"])
+        self.assertEqual(status["hub_serial"], serial)
 
     def test_web_solar_posts_only_snapshot_using_hub_key(self):
         sample = {"sampled_at": 1760000000, "readings": {"pv_voltage": 26.3}}

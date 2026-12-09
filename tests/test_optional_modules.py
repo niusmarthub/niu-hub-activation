@@ -8,6 +8,7 @@ from unittest.mock import patch
 SRC = Path(__file__).resolve().parents[1] / "niusmart_activation"
 sys.path.insert(0, str(SRC))
 import hub_eco_diagnostic as eco
+import hub_can_watchdog
 import hub_homeassistant as ha
 import hub_mqtt
 
@@ -24,6 +25,19 @@ class OptionalModuleTests(unittest.TestCase):
 
     def save(self, key, value):
         self.ledger[key] = value
+
+    def test_can_diagnostics_reports_the_measured_bitrate_and_missing_port(self):
+        with patch.object(hub_can_watchdog.subprocess, "run") as ip:
+            ip.return_value.stdout = json.dumps([{
+                "ifname": "can1", "flags": ["UP"], "linkinfo": {"info_data": {
+                    "state": "ERROR-ACTIVE", "bittiming": {"bitrate": 250000},
+                }},
+            }])
+            self.assertEqual(hub_can_watchdog.can_diagnostics(), {
+                "can0": {"status": "missing"},
+                "can1": {"status": "up", "bitrate": 250000, "bus_state": "ERROR-ACTIVE"},
+            })
+            self.assertEqual(ip.call_args.args[0], ["ip", "-j", "-d", "link", "show", "type", "can"])
 
     def test_existing_matching_sensor_has_automatic_backup(self):
         config = self.root / "custom_components" / "eco_worthy"
