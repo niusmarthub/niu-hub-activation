@@ -84,6 +84,11 @@
         <input id="code" placeholder="ABCD-1234-ABCD-1234" maxlength="19" autocomplete="off" required>
         <button type="submit">Activer le hub</button>
       </form>
+      <form id="resetForm" hidden>
+        <label for="resetCode">Code de remise à zéro envoyé à root@niusmart.com</label>
+        <input id="resetCode" maxlength="19" autocomplete="off" required>
+        <button type="submit">Confirmer la remise à zéro</button>
+      </form>
       <p id="message" role="status" hidden></p>
     </section>
     <div id="dashboard" hidden>
@@ -297,11 +302,14 @@
       const response = await fetch('/status', {cache: 'no-store'});
       if (!response.ok) throw new Error('État du hub indisponible.');
       const data = await response.json();
-      activation.hidden = data.activated || data.pending || data.recovery_needed;
+      activation.hidden = data.activated || data.pending || data.recovery_needed || data.reset_pending;
+      node('resetForm').hidden = !data.reset_available;
       node('dashboard').hidden = !data.activated;
       node('hubState').textContent = data.activated ? `Activé · ${data.hub}` :
         data.pending ? 'Confirmation en attente' :
-        data.recovery_needed ? 'Récupération requise' : 'Non activé';
+        data.reset_pending ? 'Remise à zéro en cours' :
+        data.recovery_needed ? 'Récupération requise' :
+        data.temporary_name ? 'Non activé · NetBird ' + data.temporary_name : 'Non activé';
       node('hubSerialRow').hidden = !data.hub_serial;
       node('hubSerial').textContent = data.hub_serial || '';
       node('syncRow').hidden = !data.activated;
@@ -377,6 +385,11 @@
       const registers = diagnostic.registres || [];
       const diagnostics = {
         direct_wait: 'En attente de la lecture Bluetooth par Niu Hub.',
+        direct_scan_failed: 'Le balayage Bluetooth du hub a échoué. Consultez le journal.',
+        direct_not_found: 'Le hub ne détecte pas l’adaptateur MPPT-BT02 avec les paramètres actuels.',
+        direct_multiple: 'Plusieurs adaptateurs MPPT-BT02 sont visibles. Indiquez celui du site dans solar_bluetooth_address.',
+        direct_modbus_timeout: 'Le MPPT-BT02 a été détecté, mais la réponse Modbus a expiré.',
+        direct_read_failed: 'La lecture Bluetooth du MPPT a échoué. Consultez le journal.',
         installed: 'En attente des deux trames. Redémarrez Home Assistant si le diagnostic vient d’être installé.',
         different_version: 'Le fichier ECO-WORTHY présent diffère de la version du pilote.',
         backup_conflict: 'La sauvegarde ECO-WORTHY existante doit être vérifiée.',
@@ -431,6 +444,27 @@
         message.textContent = 'Connexion au service local impossible.';
       } finally {
         button.disabled = false;
+      }
+    });
+
+    node('resetForm').addEventListener('submit', async event => {
+      event.preventDefault();
+      if (!confirm('Supprimer l’identité et les données locales de ce site sur ce hub ?')) return;
+      const submit = event.currentTarget.querySelector('button');
+      submit.disabled = true;
+      message.hidden = false;
+      try {
+        const response = await fetch('/reset/confirm', {
+          method: 'POST', headers: {'Content-Type': 'application/json', 'X-Niu-Hub-Request': 'reset'},
+          body: JSON.stringify({code: node('resetCode').value.trim().toUpperCase()}),
+        });
+        const result = await response.json();
+        message.textContent = result.message;
+        if (result.success) node('resetCode').value = '';
+      } catch {
+        message.textContent = 'Connexion au service local impossible.';
+      } finally {
+        submit.disabled = false;
       }
     });
 

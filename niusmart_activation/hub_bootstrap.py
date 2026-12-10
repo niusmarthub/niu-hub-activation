@@ -1,4 +1,4 @@
-"""Provision the shared NiuSmart defaults after a new hub activation."""
+"""Provision the shared NiuSmart defaults for an activated hub."""
 
 import json
 import os
@@ -25,6 +25,7 @@ INPUT_UNIQUE_ID = re.compile(r"[a-z0-9_-]+_n4dih32_di(0[1-9]|[12][0-9]|3[0-2])")
 DEVICE_CODE = re.compile(r"[A-Za-z0-9_-]+")
 BMS_SOURCE = Path("/usr/local/share/niu_bms_ble")
 BMS_ADDRESS = re.compile(r"(?:[0-9A-F]{2}:){5}[0-9A-F]{2}")
+CONFIG_FLOW = "config/config_entries/flow"
 
 
 class CoreCommandError(RuntimeError):
@@ -103,6 +104,32 @@ def config_entries(root):
     return json.loads(path.read_text(encoding="utf-8"))["data"]["entries"] if path.is_file() else []
 
 
+def config_flow_path(flow):
+    flow_id = flow.get("flow_id")
+    if not isinstance(flow_id, str) or not re.fullmatch(r"[A-Za-z0-9_-]+", flow_id):
+        raise RuntimeError("Identifiant de configuration Home Assistant invalide")
+    return f"{CONFIG_FLOW}/{flow_id}"
+
+
+def discovered_config_flow(domain, source):
+    with core_dashboard_session() as call:
+        flows = call("config_entries/flow/progress")
+    matches = [flow for flow in flows
+               if flow.get("handler") == domain and flow.get("context", {}).get("source") == source]
+    return core_api(config_flow_path(matches[0])) if len(matches) == 1 else None
+
+
+def connect_bluetooth_integration(root):
+    if any(row.get("domain") == "bluetooth" for row in config_entries(root)):
+        return True
+    flow = discovered_config_flow("bluetooth", "integration_discovery")
+    if flow is None:
+        flow = core_api(CONFIG_FLOW, b'{"handler":"bluetooth"}')
+    if flow.get("type") == "form" and flow.get("step_id") == "single_adapter":
+        flow = core_api(config_flow_path(flow), b"{}")
+    return flow.get("type") == "create_entry" or flow.get("reason") == "already_configured"
+
+
 def install_bms(root, source=BMS_SOURCE):
     target = root / "custom_components" / "bms_ble"
     if target.exists() or target.is_symlink():
@@ -132,14 +159,11 @@ def configure_bms(root, addresses):
             raise
         if flow.get("type") != "form" or flow.get("step_id") != "user":
             return "batteries en attente"
-        flow_id = flow["flow_id"]
-        if not re.fullmatch(r"[A-Za-z0-9_-]+", flow_id):
-            raise RuntimeError("Identifiant de configuration BMS invalide")
         choices = next((field.get("selector", {}).get("select", {}).get("options", [])
                         for field in flow.get("data_schema", []) if field.get("name") == "address"), [])
         discovered = {item["value"].upper(): item["value"] for item in choices
                       if isinstance(item, dict) and isinstance(item.get("value"), str)}
-        flow_path = f"config/config_entries/flow/{flow_id}"
+        flow_path = config_flow_path(flow)
         if address not in discovered:
             # Close a flow that did not find the assigned battery.
             core_api(flow_path, method="DELETE")
@@ -154,12 +178,13 @@ def connect_mqtt_integration(root):
     if any(row.get("domain") == "mqtt" for row in config_entries(root)):
         return True
     mqtt_service()  # The existing provisioning worker installs and starts Mosquitto.
-    flow = core_api("config/config_entries/flow", b'{"handler":"mqtt"}')
+    flow = discovered_config_flow("mqtt", "hassio")
+    if flow is None:
+        flow = core_api(CONFIG_FLOW, b'{"handler":"mqtt"}')
     if flow.get("type") == "menu" and "addon" in flow.get("menu_options", []):
-        flow_id = flow["flow_id"]
-        if not re.fullmatch(r"[A-Za-z0-9_-]+", flow_id):
-            raise RuntimeError("Identifiant de configuration MQTT invalide")
-        flow = core_api(f"config/config_entries/flow/{flow_id}", b'{"next_step_id":"addon"}')
+        flow = core_api(config_flow_path(flow), b'{"next_step_id":"addon"}')
+    if flow.get("type") == "form" and flow.get("step_id") == "hassio_confirm":
+        flow = core_api(config_flow_path(flow), b"{}")
     return flow.get("type") == "create_entry" or any(
         row.get("domain") == "mqtt" for row in config_entries(root)
     )

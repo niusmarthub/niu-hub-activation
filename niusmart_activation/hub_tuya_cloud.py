@@ -5,9 +5,11 @@ The bridge does not send cloud commands or change Home Assistant configuration.
 """
 import os
 import re
+from math import isfinite
 from datetime import datetime, timezone
 
 import websocket
+from hub_event_queue import check_identity, post_json
 
 INVALID = {"unknown", "unavailable", "none", ""}
 CLOUD_MAX_AGE = 1800
@@ -27,7 +29,7 @@ def _ws_request(commands):
     if not token:
         return None
     ws = websocket.create_connection(
-        "ws://supervisor/core/api/websocket", timeout=10,
+        "ws://supervisor/core/websocket", timeout=10,
         http_proxy_host=None,
     )
     try:
@@ -138,3 +140,48 @@ def read_cloud_states(feed):
         else:
             cached.setdefault(device_id, {})[dp_id] = value
     return fresh, cached
+
+
+def read_portal_states(config, feed):
+    reply = post_json(config["api_base_url"], config, "hub_tuya_cloud_api.php", {}, timeout=22)
+    check_identity(reply, config)
+    states = reply.get("states")
+    if not isinstance(states, dict):
+        raise ValueError("Invalid Smart Life measurement response")
+    result = {}
+    for module in feed["modules"]:
+        device_id = module["tuya_device_id"]
+        values = states.get(device_id)
+        if not isinstance(values, dict):
+            continue
+        datapoints = {}
+        for dp in module.get("datapoints") or []:
+            code = dp.get("status_code")
+            dp_id = str(dp.get("dp_id", ""))
+            if (not isinstance(code, str) or not dp_id.isdigit()
+                    or re.fullmatch(r"(?:switch|relay)(?:_\d+)?", code.lower())):
+                continue
+            value = values.get(code)
+            if (type(value) in (bool, int) or (type(value) is float and isfinite(value))
+                    or (isinstance(value, str) and value.lower() not in INVALID and len(value) < 128)):
+                datapoints[dp_id] = value
+        if datapoints:
+            result[device_id] = datapoints
+    return result
+
+
+def read_cloud_sources(config, feed, on_portal_error):
+    try:
+        portal = read_portal_states(config, feed)
+    except (OSError, RuntimeError, ValueError) as exc:
+        on_portal_error(exc)
+        portal = {}
+    if len(portal) == len(feed["modules"]):
+        return portal, {}
+    try:
+        fresh, cached = read_cloud_states(feed)
+    except (OSError, websocket.WebSocketException, ValueError):
+        if not portal:
+            raise
+        return portal, {}
+    return {**fresh, **portal}, cached

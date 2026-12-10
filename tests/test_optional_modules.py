@@ -1,8 +1,10 @@
+import asyncio
 import json
 import sys
 import tempfile
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import patch
 
 SRC = Path(__file__).resolve().parents[1] / "niusmart_activation"
@@ -11,9 +13,26 @@ import hub_eco_diagnostic as eco
 import hub_can_watchdog
 import hub_homeassistant as ha
 import hub_mqtt
+from hub_solar import SolarBluetoothError, read_solar
 
 
 class OptionalModuleTests(unittest.TestCase):
+    def test_solar_scan_reports_distinct_discovery_failures(self):
+        from bleak.exc import BleakError
+
+        adapter = SimpleNamespace(name="MPPT-BT02", address="00:11:22:33:44:55")
+        advert = SimpleNamespace(local_name="MPPT-BT02")
+        with patch("bleak.BleakScanner.discover") as scan:
+            scan.return_value = {}
+            with self.assertRaisesRegex(SolarBluetoothError, "direct_not_found"):
+                asyncio.run(read_solar(""))
+            scan.return_value = {"first": (adapter, advert), "second": (adapter, advert)}
+            with self.assertRaisesRegex(SolarBluetoothError, "direct_multiple"):
+                asyncio.run(read_solar(""))
+            scan.side_effect = BleakError("Bluetooth unavailable")
+            with self.assertRaisesRegex(SolarBluetoothError, "direct_scan_failed"):
+                asyncio.run(read_solar(""))
+
     def setUp(self):
         temporary = tempfile.TemporaryDirectory()
         self.addCleanup(temporary.cleanup)
@@ -136,3 +155,27 @@ class OptionalModuleTests(unittest.TestCase):
                 "/addons", "/store/addons/core_mosquitto/install",
                 "/addons/core_mosquitto/info", "/addons/core_mosquitto/start",
             ])
+
+    def test_router_login_provisioning_resumes_restart_without_replacing_accounts(self):
+        pending = self.root / "mqtt_restart_pending"
+        other = {"username": "other", "password": "other-test"}
+        router = {"username": "niusmart_mqtt", "password": "existing-test"}
+        path = "/addons/core_mosquitto"
+        options = {"logins": [other], "require_certificate": False}
+        saved = {"logins": [other, router], "require_certificate": False}
+        with (patch.object(hub_mqtt, "mqtt_service", return_value={"host": "core-mosquitto"}),
+              patch("hub_netbird.supervisor", side_effect=[
+                  {"options": options}, {}, OSError("temporary restart failure"),
+                  {"options": saved}, {}, {"options": saved},
+              ]) as supervisor):
+            with self.assertRaises(OSError):
+                hub_mqtt.provision_mqtt(self.root, "new-test", pending)
+            self.assertTrue(pending.is_file())
+            self.assertEqual(hub_mqtt.provision_mqtt(self.root, "new-test", pending), "starting")
+            self.assertFalse(pending.exists())
+            self.assertEqual(hub_mqtt.provision_mqtt(self.root, "new-test", pending), "ready")
+            updates = [entry for entry in supervisor.call_args_list if entry.args[0].endswith("/options")]
+            self.assertEqual(len(updates), 1)
+            self.assertEqual(updates[0].args, (path + "/options", {"options": {
+                **options, "logins": [other, {"username": "niusmart_mqtt", "password": "new-test"}],
+            }}))

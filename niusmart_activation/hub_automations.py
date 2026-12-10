@@ -14,6 +14,7 @@ from hub_homeassistant import core_api
 TEMPLATE = Path(__file__).with_name("hub_automations.yaml")
 COMMANDS_SOURCE = Path("/usr/local/share/niu_ha_commands")
 COMMAND_FILES = ("niu_poll_command.py", "niu_schedule_agent.py")
+DOMETIC_AUTOMATION_ID = "1790738523516"
 YAML_SEQUENCE = "tag:yaml.org,2002:seq"
 
 
@@ -97,6 +98,50 @@ def merge_automations(source, defaults):
         updated = before + prefix + block.replace("\n", newline) + after
     yaml.compose(updated)
     return updated, len(missing), len(replacements)
+
+
+def remove_bundled_dometic(source, default):
+    """Remove only the unmodified legacy publisher when its REST action is absent."""
+    sequence = yaml.compose(source)
+    if not isinstance(sequence, yaml.SequenceNode) or sequence.tag != YAML_SEQUENCE:
+        return source, False
+    matches = [item for item in sequence.value
+               if getattr(mapping(item).get("id"), "value", None) == default["id"]]
+    if len(matches) != 1:
+        return source, False
+    node = matches[0]
+    try:
+        installed = yaml.safe_load(yaml.serialize(node))
+    except yaml.YAMLError:
+        return source, False
+    if not isinstance(installed, dict):
+        return source, False
+    installed.setdefault("initial_state", default["initial_state"])
+    if installed not in (default, dict(default, initial_state=False)):
+        return source, False
+
+    start = node.start_mark.index
+    end = node.end_mark.index
+    if sequence.flow_style:
+        commas = [token.start_mark.index for token in yaml.scan(source)
+                  if isinstance(token, yaml.FlowEntryToken)]
+        index = sequence.value.index(node)
+        right = (sequence.value[index + 1].start_mark.index
+                 if index + 1 < len(sequence.value) else sequence.end_mark.index)
+        separator = next((position for position in commas if end <= position < right), None)
+        if separator is None and index:
+            left = sequence.value[index - 1].end_mark.index
+            separator = next(position for position in commas if left <= position < start)
+        if separator is not None:
+            if separator < start:
+                return source[:separator] + source[separator + 1:start] + source[end:], True
+            return source[:start] + source[end:separator] + source[separator + 1:], True
+    else:
+        entries = [token.start_mark.index for token in yaml.scan(source)
+                   if isinstance(token, yaml.BlockEntryToken)]
+        start = max(position for position in entries if position < start)
+        end = node.value[-1][1].end_mark.index
+    return source[:start] + source[end:], True
 
 
 def append_yaml(source, block):
@@ -200,7 +245,7 @@ def provision_shell_commands(root, assets=COMMANDS_SOURCE):
     return "prêt" if defaults.keys() <= available.keys() else "services en attente"
 
 
-def provision_automations(root, pending, write_pending):
+def provision_automations(root, pending, write_pending, *, legacy_dometic):
     configuration = root / "configuration.yaml"
     if not configuration.is_file():
         raise FileNotFoundError("configuration.yaml")
@@ -216,7 +261,13 @@ def provision_automations(root, pending, write_pending):
     original = path.read_bytes() if path.exists() else None
     source = original.decode("utf-8") if original is not None else ""
     defaults = yaml.safe_load(TEMPLATE.read_text(encoding="utf-8"))
-    updated, added, migrated = merge_automations(source, defaults)
+    candidate_source = source
+    removed = False
+    if not legacy_dometic:
+        dometic = next(item for item in defaults if item["id"] == DOMETIC_AUTOMATION_ID)
+        candidate_source, removed = remove_bundled_dometic(source, dometic)
+        defaults.remove(dometic)
+    updated, added, migrated = merge_automations(candidate_source, defaults)
     if updated != source:
         permissions = path.stat() if original is not None else configuration.stat()
         with tempfile.NamedTemporaryFile(dir=root, delete=False) as temporary:
@@ -236,6 +287,8 @@ def provision_automations(root, pending, write_pending):
     if pending.is_file():
         core_api("services/automation/reload", b"{}")
         pending.unlink(missing_ok=True)
+    if removed:
+        return f"{added} ajoutée(s), {migrated} corrigée(s), ancienne synchronisation Dometic retirée"
     if added or migrated:
         return f"{added} ajoutée(s), {migrated} corrigée(s)"
     return "déjà présentes"

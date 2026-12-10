@@ -27,7 +27,8 @@ $key = $data['api_key'] ?? null;
 if (!is_int($site) || $site < 1
     || !is_string($identity) || !preg_match('/\Aniu-[a-f0-9]{32}\z/', $identity)
     || !is_string($serial) || !preg_match('/\ANIUHUB[A-Z]{8}\z/', $serial)
-    || !is_string($version) || strlen($version) > 32 || !preg_match('/\A[0-9]+\.[0-9]+\.[0-9]+\z/', $version)
+    || !is_string($version) || strlen($version) > 32
+    || !preg_match('/\A(?:[0-9]+\.[0-9]+\.[0-9]+|[0-9]{4}\.[0-9]{2}\.[0-9]{2}\.[0-9]{2})\z/', $version)
     || !is_string($key) || $key === '') {
     inventoryReply(400, 'invalid_payload');
 }

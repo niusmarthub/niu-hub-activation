@@ -137,6 +137,36 @@ class ModuleFallbackTests(unittest.TestCase):
 
 
 class CloudSondeTests(unittest.TestCase):
+    def test_existing_portal_session_supplies_matching_read_only_values(self):
+        from hub_tuya_cloud import read_cloud_sources
+
+        feed = {'modules': [{'tuya_device_id': 'sonde-1', 'datapoints': [
+            {'dp_id': 1, 'status_code': 'va_temperature'}, {'dp_id': 2, 'status_code': 'switch_1'},
+        ]}]}
+        reply = {'success': True, 'site_id': CONFIG['site_id'], 'device_code': CONFIG['device_code'],
+                 'states': {'sonde-1': {'va_temperature': 192, 'switch_1': True},
+                            'other-site': {'va_temperature': 999}}}
+        with (patch('hub_tuya_cloud.post_json', return_value=reply) as request,
+              patch('hub_tuya_cloud.read_cloud_states') as homeassistant):
+            self.assertEqual(read_cloud_sources(CONFIG, feed, self.fail), ({'sonde-1': {'1': 192}}, {}))
+            request.assert_called_once_with(CONFIG['api_base_url'], CONFIG, 'hub_tuya_cloud_api.php', {}, timeout=22)
+            homeassistant.assert_not_called()
+
+    def test_cloud_fallback_uses_the_supervisor_websocket_proxy(self):
+        from hub_tuya_cloud import _ws_request
+
+        with (patch.dict('os.environ', {'SUPERVISOR_TOKEN': 'test-token'}),
+              patch('hub_tuya_cloud.websocket.create_connection') as connect):
+            socket = connect.return_value
+            socket.recv.side_effect = [
+                '{"type":"auth_required"}',
+                '{"type":"auth_ok"}',
+                '{"id":1,"success":true,"result":[]}',
+            ]
+            self.assertEqual(_ws_request(['get_states']), [[]])
+            connect.assert_called_once_with('ws://supervisor/core/websocket', timeout=10, http_proxy_host=None)
+            socket.close.assert_called_once_with()
+
     def test_reports_unchanged_temperature_and_keeps_old_data_as_cache_after_restart(self):
         from datetime import datetime, timedelta, timezone
         from hub_tuya_cloud import read_cloud_states

@@ -43,6 +43,7 @@ class ActivationTest(unittest.TestCase):
         for name in ('DATA_DIR', 'CONFIG_FILE', 'BACKUP_FILE', 'PENDING_FILE', 'ROTATION_FILE', 'IDENTIFIER_FILE', 'SHARED_FILE', 'SHARED_ARCHIVE', 'api'):
             self.orig[name] = getattr(hub, name)
         self.addCleanup(self.restore)
+        self.report_hub_inventory = hub.report_hub_inventory
         self.inventory_report = self.enterContext(patch.object(hub, 'report_hub_inventory'))
         path = Path(self.tmp.name)
         hub.DATA_DIR = path
@@ -69,6 +70,18 @@ class ActivationTest(unittest.TestCase):
 
     def get_config(self):
         return hub.load_active_config()
+
+    def test_inventory_uses_its_own_endpoint_on_default_server(self):
+        serial = 'NIUHUBABCDEFGH'
+        with patch.object(hub, 'api') as api:
+            self.report_hub_inventory(CONFIG, serial)
+        api.assert_called_once_with({
+            'site_id': CONFIG['site_id'],
+            'hub_identifier': HUB_ID,
+            'api_key': OLD_KEY,
+            'hub_serial': serial,
+            'addon_version': hub.ADDON_VERSION,
+        }, 'https://niusmart.com/hub_inventory_api.php', timeout=5)
 
     def test_activation_requires_every_site_field(self):
         conf = dict(CONFIG)
@@ -132,6 +145,70 @@ class ActivationTest(unittest.TestCase):
         self.assertEqual(posted.get_header("X-api-key"), OLD_KEY)
         self.assertNotIn("X-api-key", posted.headers)
         self.assertEqual(json.loads(posted.data), {**sample, 'site_id': 2})
+
+    def test_confirmed_hub_reset_resumes_after_a_lost_server_response(self):
+        self.put_config()
+        hub.write_json_atomic(hub.BACKUP_FILE, hub.make_backup(CONFIG))
+        hub.write_json_atomic(hub.DATA_DIR / 'hardware_serial.json', {'serial': 'NIUHUBABCDEFGH'})
+        hub.write_json_atomic(hub.DATA_DIR / 'options.json', {'local_tablet': True})
+        alias = 'hub-123456abcdef'
+        receipt = 'b' * 64
+        with (patch.multiple(hub, RESET_FILE=hub.DATA_DIR / 'hub_reset_pending.json',
+                             RESET_COMPLETE_FILE=hub.DATA_DIR / 'hub_reset_complete.json',
+                             NETBIRD_PENDING_FILE=hub.DATA_DIR / 'netbird_pending.json',
+                             **{name: hub.DATA_DIR / name for name in (
+                                 'TUYA_INVENTORY_FILE', 'TUYA_MANUAL_IP_FILE', 'TUYA_SWITCHES_FILE',
+                                 'TUYA_MODULE_ORDER_FILE', 'TUYA_ACTIVE_ATTEMPT_FILE')}),
+              patch.object(hub, 'RESET_RESTART') as restart,
+              patch.object(hub, 'reset_api', side_effect=[
+                  RuntimeError('Invalid code'),
+                  {'status': 'authorized', 'request_id': 42, 'receipt': receipt, 'temporary_name': alias},
+                  TimeoutError(),
+                  {'status': 'completed'},
+              ]) as api):
+            with self.assertRaises(RuntimeError):
+                hub.authorize_local_reset('AAAA-BBBB-CCCC-DDDD', '100.64.2.3')
+            self.assertTrue(hub.SHARED_FILE.exists())
+            self.assertFalse(hub.RESET_FILE.exists())
+            hub.authorize_local_reset('AAAA-BBBB-CCCC-DDDD', '100.64.2.3')
+            restart.set.assert_called_once()
+            self.assertTrue(hub.SHARED_FILE.exists())
+            self.assertNotIn('api_key', hub.load_json(hub.RESET_FILE))
+            with self.assertRaises(TimeoutError):
+                hub.complete_local_reset()
+            self.assertFalse(hub.SHARED_FILE.exists())
+            self.assertFalse(hub.BACKUP_FILE.exists())
+            self.assertTrue(hub.RESET_FILE.exists())
+            hub.complete_local_reset()
+            self.assertFalse(hub.RESET_FILE.exists())
+            self.assertEqual(api.call_args.kwargs, {'request_id': 42, 'receipt': receipt})
+            self.assertEqual(hub.dashboard_status()['temporary_name'], alias)
+            self.assertEqual(hub.hub_serial(), 'NIUHUBABCDEFGH')
+            self.assertTrue((hub.DATA_DIR / 'options.json').is_file())
+
+    def test_web_solar_sends_fresh_samples_at_eco_interval(self):
+        self.put_config()
+        identity = (CONFIG["site_id"], HUB_ID)
+        start = 1760000000
+        elapsed = [0, 30, hub.ECO_BATCH_INTERVAL]
+        samples = [{"sampled_at": start + seconds, "readings": {"pv_voltage": 26 + index}}
+                   for index, seconds in enumerate(elapsed)]
+
+        def next_iteration():
+            sample = next(iterations, None)
+            hub.SOLAR_WEB_SAMPLE = (identity, sample) if sample is not None else None
+            return sample is None
+
+        iterations = iter(samples)
+        with (patch.object(hub, "SOLAR_WEB_SAMPLE", None),
+              patch.object(hub, "STOP") as stop,
+              patch.object(hub.time, "time", side_effect=[start + seconds for seconds in elapsed]),
+              patch.object(hub.time, "monotonic", side_effect=elapsed),
+              patch.object(hub, "requested_sync_mode", return_value="eco"),
+              patch.object(hub, "send_solar_web_sample") as send):
+            stop.is_set.side_effect = next_iteration
+            hub.solar_web_sync_loop()
+        self.assertEqual([item.args[1] for item in send.call_args_list], [samples[0], samples[2]])
 
     def test_update_cannot_change_key_or_server(self):
         self.put_config()

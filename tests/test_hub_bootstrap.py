@@ -6,21 +6,95 @@ from pathlib import Path
 from unittest.mock import Mock, call, patch
 
 import hub_bootstrap as bootstrap
+import activation_server as activation
 
 
 class HubBootstrapTest(unittest.TestCase):
+    def test_existing_solar_hub_provisions_mqtt_and_bms_without_reinstalling_dashboard(self):
+        config = {"hub_identifier": "niu-test", "site_id": 22, "device_code": "REM-0022",
+                  "site_config": {"has_solar_panels": 1}}
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            options = root / "options.json"
+            options.write_text('{"local_tablet": true}')
+            for status in ("ready", "existing_configuration"):
+                with (self.subTest(status=status),
+                      patch.multiple(activation, DATA_DIR=root, PENDING_FILE=root / "pending.json",
+                                     SHARED_FILE=root / "niusmart" / "hub_config.json", ADDON_OPTIONS=options,
+                                     MQTT_BROKER_STATUS=status),
+                      patch.object(activation, "STOP") as stop,
+                      patch.object(activation, "load_active_config", return_value=config),
+                      patch.object(activation, "validate_identity_for_sync", return_value=True),
+                      patch.object(bootstrap, "connect_bluetooth_integration", return_value=True) as bluetooth,
+                      patch.object(bootstrap, "connect_mqtt_integration", return_value=True) as connect,
+                      patch.object(bootstrap, "install_inputs") as inputs,
+                      patch.object(bootstrap, "install_dashboards") as dashboard,
+                      patch.object(bootstrap, "install_bms") as bms):
+                    stop.is_set.side_effect = [False, True]
+                    activation.homeassistant_bootstrap_loop()
+                    if status == "ready":
+                        connect.assert_called_once_with(root)
+                        inputs.assert_called_once_with(root, config["device_code"])
+                    else:
+                        connect.assert_not_called()
+                        inputs.assert_not_called()
+                    dashboard.assert_not_called()
+                    bms.assert_called_once_with(root)
+                    bluetooth.assert_called_once_with(root)
+
     def test_mqtt_flow_uses_local_supervisor_addon(self):
-        with tempfile.TemporaryDirectory() as directory, patch.object(bootstrap, "mqtt_service"), patch.object(
+        with (tempfile.TemporaryDirectory() as directory, patch.object(bootstrap, "mqtt_service"),
+              patch.object(bootstrap, "discovered_config_flow", return_value=None), patch.object(
             bootstrap, "core_api", side_effect=[
                 {"type": "menu", "flow_id": "abc", "menu_options": ["addon", "broker"]},
                 {"type": "create_entry"},
             ],
-        ) as core_api:
+        ) as core_api):
             self.assertTrue(bootstrap.connect_mqtt_integration(Path(directory)))
             self.assertEqual(core_api.call_args_list, [
                 call("config/config_entries/flow", b'{"handler":"mqtt"}'),
                 call("config/config_entries/flow/abc", b'{"next_step_id":"addon"}'),
             ])
+
+    def test_confirms_the_discovery_cards_without_starting_duplicate_flows(self):
+        for domain, source, step, connect_integration in (
+            ("bluetooth", "integration_discovery", "single_adapter", bootstrap.connect_bluetooth_integration),
+            ("mqtt", "hassio", "hassio_confirm", bootstrap.connect_mqtt_integration),
+        ):
+            with (self.subTest(domain=domain), tempfile.TemporaryDirectory() as directory,
+                  patch.object(bootstrap, "mqtt_service"),
+                  patch.object(bootstrap, "core_dashboard_session") as session,
+                  patch.object(bootstrap, "core_api") as api):
+                discovery = session.return_value.__enter__.return_value
+                discovery.return_value = [
+                    {"handler": domain, "context": {"source": "other"}, "flow_id": "ignore"},
+                    {"handler": domain, "context": {"source": source}, "flow_id": "known"},
+                ]
+                api.side_effect = [
+                    {"type": "form", "step_id": step, "flow_id": "known"},
+                    {"type": "create_entry"},
+                ]
+                root = Path(directory)
+                self.assertTrue(connect_integration(root))
+                discovery.assert_called_once_with("config_entries/flow/progress")
+                self.assertEqual(api.call_args_list, [
+                    call("config/config_entries/flow/known"),
+                    call("config/config_entries/flow/known", b"{}"),
+                ])
+                registry = root / ".storage/core.config_entries"
+                registry.parent.mkdir()
+                registry.write_text(json.dumps({"data": {"entries": [{"domain": domain}]}}))
+                self.assertTrue(connect_integration(root))
+                self.assertEqual(api.call_count, 2)
+
+    def test_bluetooth_waits_when_home_assistant_requires_adapter_selection(self):
+        with (tempfile.TemporaryDirectory() as directory,
+              patch.object(bootstrap, "discovered_config_flow", return_value=None),
+              patch.object(bootstrap, "core_api", return_value={
+                  "type": "form", "step_id": "multiple_adapters", "flow_id": "choose",
+              }) as api):
+            self.assertFalse(bootstrap.connect_bluetooth_integration(Path(directory)))
+            api.assert_called_once_with("config/config_entries/flow", b'{"handler":"bluetooth"}')
 
     def test_existing_mqtt_entry_is_not_changed(self):
         with tempfile.TemporaryDirectory() as directory, patch.object(bootstrap, "core_api") as api:

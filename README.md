@@ -2,6 +2,15 @@
 
 Ce dépôt contient l’add-on Home Assistant et ses tests Python. Les fichiers cPanel de la version 0.4.2 sont livrés séparément.
 
+## Version 2026.12.10.01
+
+- Le numéro de version suit le format `AAAA.MM.JJ.RR`, où `RR` est le numéro de révision de la journée. Mettre à jour `web/hub_inventory_api.php` sur NiuSmart pour que le portail accepte ce format et continue d’accepter les anciennes versions.
+- MQTT et Bluetooth sont configurés automatiquement sur les hubs concernés, y compris après une mise à jour. Le hub ajoute les entrées NDIH-432 manquantes et installe BMS BLE lorsqu’il est requis.
+- Pour un QX210 déjà configuré, saisir son mot de passe MQTT comme option facultative `router_mqtt_password` dans Niu Hub Activation. L’add-on crée le compte local Mosquitto `niusmart_mqtt` si nécessaire. Les comptes existants sont conservés.
+- Le tableau de bord précise les erreurs de lecture Bluetooth du MPPT. Les mesures solaires récentes sont synchronisées en mode ÉCONO toutes les quinze minutes.
+- La version corrige la destination des rapports version/numéro de série et retire l’automatisation Dometic standard si son ancienne action REST est indisponible.
+- Le hub peut lire les mesures depuis la session Smart Life de NiuSmart et recevoir une demande de remise à zéro confirmée par courriel. Les fichiers à déployer sont décrits dans la section consacrée au portail.
+
 ## Version 0.4.10
 
 - Active au démarrage les automatisations NiuSmart livrées avec l’add-on. La migration corrige le modèle 0.4.9 et détecte les conflits de nom ou d’identifiant.
@@ -14,7 +23,14 @@ Ce dépôt contient l’add-on Home Assistant et ses tests Python. Les fichiers 
 - L’activation et les clés sont liées au site attribué par NiuSmart. Les événements conservés localement restent liés au site et à l’identité du Hub, y compris après une rotation de clé.
 - Le Hub conserve les changements d’état compatibles dans SQLite et les supprime après confirmation de NiuSmart, par lots de 500 événements maximum.
 - En mode AUTO, l’activité sur NiuSmart réveille la synchronisation pendant cinq minutes. La file se vide également toutes les 15 minutes en ÉCONO et en priorité sous pression disque. Les fonctions locales continuent.
-- Le tableau de bord préfère la lecture LOCAL, puis le secours CLOUD via Smart Life dans Home Assistant. La source CACHE affiche la dernière lecture connue sur le tableau de bord local pendant au plus 24 heures.
+- Le tableau de bord privilégie la lecture LOCAL. En cas d’échec, le hub peut lire les mesures CLOUD à partir de la session Smart Life du site dans NiuSmart. Une intégration Tuya déjà liée dans Home Assistant demeure une source de secours. La source CACHE affiche la dernière lecture connue pendant au plus 24 heures.
+
+### Activer le secours Smart Life et la remise à zéro sur le portail
+
+- Placer `hub_tuya_cloud_api.php`, `hub_reset_api.php`, `hub_reset_common.php` et la nouvelle version de `hub_management.php` dans le répertoire web de NiuSmart. La page de gestion réutilise `access.php` et `dashboard_site_status.php`.
+- Placer `web/smartlife_read_states.py` dans le dossier privé `niusmart_private`. Il utilise la même installation Python et les mêmes sessions par site que l’opération Smart Life existante. Le premier appairage Smart Life se fait dans le portail.
+- Exécuter la migration `migrations/20261209_hub_reset.sql`. Dans la configuration PHP privée, définir `NIU_NETBIRD_API_URL` (l’URL HTTPS de l’API, avec le suffixe `/api`) et `NIU_NETBIRD_API_TOKEN` (un jeton autorisé à lire et renommer les pairs). Configurer l’envoi de courriel de `root@niusmart.com` sur le serveur.
+- Le compte root demande le code depuis **Gestion des hubs**, puis le saisit sur la page Niu Hub Activation ouverte via l’adresse NetBird. Le code est valide huit heures. Le serveur renomme le pair existant. Le hub efface ensuite l’identité, les fichiers de synchronisation et la file NiuSmart. Il garde l’installation de NetBird, son numéro de série matériel et la configuration générale de Home Assistant. Le portail expire l’ancienne activation et renouvelle la clé du site après réception de la confirmation finale.
 - La protection alerte sous 256 Mio libres ou à 75 % de la limite de 256 Mio de la file. Sous 128 Mio libres ou à saturation de la file, la capture suspend les nouvelles écritures d’événements et conserve les événements déjà enregistrés. Les événements refusés sont comptabilisés.
 - La compilation GHCR de cette branche cible `linux/arm64` et `linux/amd64` et publie uniquement le tag `0.4.2`.
 

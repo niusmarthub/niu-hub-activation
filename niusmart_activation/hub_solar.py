@@ -20,6 +20,13 @@ REGISTER_NOTES = {
     0x040F: "État LOAD (0 = désactivée, 1 = active)",
 }
 
+
+class SolarBluetoothError(RuntimeError):
+    def __init__(self, status):
+        super().__init__(status)
+        self.status = status
+
+
 def registers(frame):
     if len(frame) != 35 or frame[:3] != b"\x01\x03\x1e":
         raise ValueError("Format de réponse Modbus invalide.")
@@ -88,18 +95,19 @@ def web_solar_readings(status):
 
 async def read_solar(address):
     from bleak import BleakClient, BleakScanner
+    from bleak.exc import BleakError
 
-    discovered = await BleakScanner.discover(timeout=5, return_adv=True)
+    try:
+        discovered = await BleakScanner.discover(timeout=5, return_adv=True)
+    except (BleakError, OSError, RuntimeError) as exc:
+        raise SolarBluetoothError("direct_scan_failed") from exc
     matches = [
         device for device, adv in discovered.values()
         if "MPPT-BT02" in (adv.local_name or device.name or "").upper()
         and (not address or device.address.upper() == address.upper())
     ]
     if len(matches) != 1:
-        raise RuntimeError(
-            "Plusieurs adaptateurs MPPT-BT02 détectés. Renseignez solar_bluetooth_address."
-            if matches else "Adaptateur MPPT-BT02 introuvable."
-        )
+        raise SolarBluetoothError("direct_multiple" if matches else "direct_not_found")
 
     queue = asyncio.Queue()
 
@@ -113,7 +121,11 @@ async def read_solar(address):
             while not queue.empty():
                 queue.get_nowait()
             await client.write_gatt_char(REQUEST_UUID, request, response=False)
-            responses.append(registers(await asyncio.wait_for(queue.get(), timeout=8)))
+            try:
+                frame = await asyncio.wait_for(queue.get(), timeout=8)
+            except TimeoutError as exc:
+                raise SolarBluetoothError("direct_modbus_timeout") from exc
+            responses.append(registers(frame))
             if request == REQUEST_MEASURES:
                 await asyncio.sleep(0.3)
 

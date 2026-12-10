@@ -1,5 +1,5 @@
 name: "Niu Hub Activation"
-version: "0.4.10"
+version: "2026.12.10.01"
 slug: "niu_activation"
 # Image multiarchitecture construite et publiee par GitHub Actions.
 # Le Supervisor telecharge la version correspondante au lieu de compiler sur le hub.
@@ -40,6 +40,7 @@ schema:
   router_host: str?
   router_username: str?
   router_password: password?
+  router_mqtt_password: password?
 services:
   - mqtt:want
 

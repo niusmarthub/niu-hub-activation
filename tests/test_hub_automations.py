@@ -90,7 +90,7 @@ class HubAutomationsTest(unittest.TestCase):
             defaults = yaml.safe_load(automations.TEMPLATE.read_text())
             target.write_text(yaml.safe_dump([dict(item, initial_state=False) for item in defaults]))
             pending = root / "reload.json"
-            self.assertEqual(automations.provision_automations(root, pending, save_pending),
+            self.assertEqual(automations.provision_automations(root, pending, save_pending, legacy_dometic=True),
                              "0 ajoutée(s), 5 corrigée(s)")
             self.assertTrue(all(item["initial_state"] for item in yaml.safe_load(target.read_text())))
             self.assertFalse(pending.exists())
@@ -106,10 +106,37 @@ class HubAutomationsTest(unittest.TestCase):
             target.write_text(source)
             pending = root / "reload.json"
             with self.assertRaisesRegex(ValueError, "Conflit d’identifiant ou de nom"):
-                automations.provision_automations(root, pending, save_pending)
+                automations.provision_automations(root, pending, save_pending, legacy_dometic=True)
             self.assertEqual(target.read_text(), source)
             self.assertFalse(pending.exists())
             reload.assert_not_called()
+
+    def test_missing_dometic_action_retires_only_the_bundled_publisher(self):
+        defaults = yaml.safe_load(automations.TEMPLATE.read_text())
+        legacy = next(item.copy() for item in defaults if item["id"] == automations.DOMETIC_AUTOMATION_ID)
+        legacy.pop("initial_state")
+        customized = dict(legacy, description="Adaptée sur le site")
+        for flow_style in (False, True):
+            for installed, expected in (([], []), ([legacy], []), ([customized], [customized])):
+                with (self.subTest(flow_style=flow_style, installed=bool(installed), preserved=bool(expected)),
+                      tempfile.TemporaryDirectory() as directory, patch.object(automations, "core_api") as reload):
+                    root = Path(directory)
+                    (root / "configuration.yaml").write_text("automation: !include automations.yaml\n")
+                    target = root / "automations.yaml"
+                    local = {"id": "site-only", "alias": "Locale"}
+                    target.write_text("# Réglages locaux\n" + yaml.safe_dump(
+                        [local, *installed], default_flow_style=flow_style))
+                    pending = root / "reload.json"
+                    automations.provision_automations(root, pending, save_pending, legacy_dometic=False)
+                    result = target.read_text()
+                    self.assertTrue(result.startswith("# Réglages locaux\n"))
+                    entries = yaml.safe_load(result)
+                    self.assertEqual(len(entries), 5 + len(expected))
+                    self.assertIn(local, entries)
+                    self.assertEqual([item for item in entries if item["id"] == legacy["id"]], expected)
+                    self.assertEqual(automations.provision_automations(
+                        root, pending, save_pending, legacy_dometic=False), "déjà présentes")
+                    reload.assert_called_once_with("services/automation/reload", b"{}")
 
     def test_provision_retries_reload_without_rewriting_automations(self):
         with tempfile.TemporaryDirectory() as directory, patch.object(automations, "core_api") as reload:
@@ -120,11 +147,11 @@ class HubAutomationsTest(unittest.TestCase):
             pending = root / "reload.json"
             reload.side_effect = [TimeoutError, []]
             with self.assertRaises(TimeoutError):
-                automations.provision_automations(root, pending, save_pending)
+                automations.provision_automations(root, pending, save_pending, legacy_dometic=True)
             installed = target.read_text()
             self.assertEqual(len(yaml.safe_load(installed)), 5)
             self.assertTrue(pending.exists())
-            self.assertEqual(automations.provision_automations(root, pending, save_pending), "déjà présentes")
+            self.assertEqual(automations.provision_automations(root, pending, save_pending, legacy_dometic=True), "déjà présentes")
             self.assertEqual(target.read_text(), installed)
             self.assertFalse(pending.exists())
             self.assertEqual(reload.call_count, 2)
@@ -133,7 +160,7 @@ class HubAutomationsTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory, patch.object(automations, "core_api") as reload:
             root = Path(directory)
             (root / "configuration.yaml").write_text("automation: !include_dir_merge_list my_automations\n")
-            self.assertEqual(automations.provision_automations(root, root / "reload.json", save_pending),
+            self.assertEqual(automations.provision_automations(root, root / "reload.json", save_pending, legacy_dometic=True),
                              "configuration personnalisée")
             self.assertFalse((root / "automations.yaml").exists())
             reload.assert_not_called()

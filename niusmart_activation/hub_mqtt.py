@@ -116,15 +116,40 @@ def publish_samples(broker, messages):
         client.loop_stop()
 
 
-def provision_mqtt(root):
+def configure_router_login(password, restart_pending):
+    from hub_netbird import supervisor
+
+    path = "/addons/core_mosquitto"
+    info = supervisor(f"{path}/info")
+    options = info.get("options")
+    if not isinstance(options, dict) or not isinstance(options.get("logins"), list):
+        raise RuntimeError("La configuration Mosquitto ne contient pas la liste des comptes locaux.")
+    logins = options["logins"]
+    existing = [item for item in logins if item.get("username") == "niusmart_mqtt"]
+    if not existing:
+        restart_pending.touch()
+        supervisor(f"{path}/options", {
+            "options": {**options, "logins": [*logins, {"username": "niusmart_mqtt", "password": password}]},
+        })
+    if restart_pending.exists():
+        supervisor(f"{path}/restart", {}, timeout=45)
+        restart_pending.unlink(missing_ok=True)
+        return "starting"
+    return "ready"
+
+
+def provision_mqtt(root, router_mqtt_password=None, restart_pending=None):
     """Use the existing broker or have Supervisor install and start Mosquitto."""
     from hub_netbird import supervisor
 
     try:
-        mqtt_service()
-        return "ready"
+        broker = mqtt_service()
     except RuntimeError:
         pass
+    else:
+        if router_mqtt_password and broker.get("host") == "core-mosquitto":
+            return configure_router_login(router_mqtt_password, restart_pending)
+        return "ready"
 
     slug = "core_mosquitto"
     installed = any(addon.get("slug") == slug for addon in supervisor("/addons").get("addons", []))

@@ -7,7 +7,7 @@ on:
       - "tests/**"
       - ".github/workflows/build-addon-image.yml"
   push:
-    branches: [main]
+    branches: [main, pilot/2026.12.10.01]
     paths:
       - "niusmart_activation/**"
       - "tests/**"
@@ -21,21 +21,29 @@ concurrency:
   cancel-in-progress: false
 jobs:
   validate:
-    if: github.event_name == 'pull_request' || github.ref == 'refs/heads/main'
+    if: github.event_name == 'pull_request' || github.ref == 'refs/heads/main' || github.ref == 'refs/heads/pilot/2026.12.10.01'
     runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.metadata.outputs.version }}
     steps:
       - uses: actions/checkout@v4
       - name: Validate Python and addon metadata
+        id: metadata
         run: |
-          python3 -m pip install --quiet PyYAML tinytuya paho-mqtt websocket-client bleak
-          python3 -m compileall -q niusmart_activation web/pilot
+          python3 -m pip install --quiet PyYAML tinytuya paho-mqtt websocket-client bleak awesomeversion
+          python3 -m compileall -q niusmart_activation web
           node --check web/pilot/solar_bms_summary.js
           python3 - <<'PY'
-          import pathlib, yaml
+          import os, pathlib, re, yaml
+          from awesomeversion import AwesomeVersion
           cfg = yaml.safe_load(pathlib.Path("niusmart_activation/config.yaml").read_text())
-          assert cfg["version"] == "0.4.10", "Version mismatch"
+          version = cfg["version"]
+          assert re.fullmatch(r"(?:[0-9]+\.[0-9]+\.[0-9]+|[0-9]{4}\.[0-9]{2}\.[0-9]{2}\.[0-9]{2})", version)
+          assert AwesomeVersion("2026.12.10.02") > AwesomeVersion("2026.12.10.01") > AwesomeVersion("0.4.10")
           assert cfg["arch"] == ["aarch64", "amd64"]
           assert cfg["image"] == "ghcr.io/niusmarthub/niu-hub-activation"
+          with open(os.environ["GITHUB_OUTPUT"], "a") as output:
+              print(f"version={version}", file=output)
           PY
       - name: Test batch transport and hub features
         run: |
@@ -62,7 +70,7 @@ jobs:
       packages: write
     if: >-
       github.event_name == 'workflow_dispatch' ||
-      (github.event_name == 'push' && endsWith(github.event.head_commit.message, '[publish 0.4.10]'))
+      (github.event_name == 'push' && endsWith(github.event.head_commit.message, '[publish 2026.12.10.01]'))
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -79,21 +87,23 @@ jobs:
           context: ./niusmart_activation
           platforms: linux/amd64,linux/arm64
           push: true
-          tags: ghcr.io/niusmarthub/niu-hub-activation:0.4.10
+          tags: ghcr.io/niusmarthub/niu-hub-activation:${{ needs.validate.outputs.version }}
           provenance: false
 
   verify-public-image:
-    needs: publish
+    needs: [validate, publish]
     runs-on: ubuntu-latest
     steps:
       - name: Verify anonymous pull and both architectures
+        env:
+          NIU_IMAGE_TAG: ${{ needs.validate.outputs.version }}
         run: |
           python3 - <<'PY'
-          import json
+          import json, os
           import urllib.request
           base = "https://ghcr.io"
           image = "niusmarthub/niu-hub-activation"
-          tag = "0.4.10"
+          tag = os.environ["NIU_IMAGE_TAG"]
           token_url = base + "/token?scope=repository:" + image + ":pull&service=ghcr.io"
           with urllib.request.urlopen(token_url, timeout=30) as response:
               token = json.load(response)["token"]

@@ -57,6 +57,7 @@ import re
 import secrets
 import ssl
 import subprocess
+import sys
 import tempfile
 import time
 import urllib.error
@@ -82,6 +83,8 @@ ICON_FILE = Path(__file__).with_name('icon.png')
 DASHBOARD_FILE = Path(__file__).with_name('hub_dashboard.html')
 ADDON_VERSION = yaml.safe_load(Path(__file__).with_name('config.yaml').read_text(encoding='utf-8'))['version']
 NETBIRD_PENDING_FILE = DATA_DIR / 'netbird_pending.json'
+RESET_FILE = DATA_DIR / 'hub_reset_pending.json'
+RESET_COMPLETE_FILE = DATA_DIR / 'hub_reset_complete.json'
 ADDON_OPTIONS = Path('/data/options.json')
 
 SYNC_INTERVAL = max(60, int(os.environ.get('NIU_SYNC_INTERVAL', '3600')))
@@ -109,6 +112,8 @@ DISCOVERY_REQUEST = Event()
 STATE_RESCAN = Event()
 BATCH_WAKE = Event()
 SYNC_REQUEST = Event()
+RESET_RESTART = Event()
+RESET_AVAILABLE = False
 DISCOVERY_STATUS = 'En attente'
 TUYA_TARGETS = None
 MODULE_STATUS = {'scanned_at': None, 'modules': [], 'error': None, 'energy_mqtt': 'En attente de l’inventaire',
@@ -203,6 +208,8 @@ def shared_to_internal(shared):
 
 def load_active_config():
     """Le fichier Home Assistant est prioritaire, jamais le JSON prive."""
+    if RESET_FILE.exists():
+        return None
     if SHARED_FILE.exists():
         return shared_to_internal(load_json(SHARED_FILE))
     # Ne jamais synchroniser un fichier prive a la place du fichier Home Assistant.
@@ -359,7 +366,10 @@ def endpoint(config, filename):
     base = validate_base_url(config['api_base_url'])
     # Compatibilite des URLs deja parametrables par les variables d'env.
     if base == DEFAULT_BASE_URL:
-        return ACTIVATION_URL if filename == 'hub-activation.php' else KEY_UPDATE_URL
+        if filename == 'hub-activation.php':
+            return ACTIVATION_URL
+        if filename == 'key-update.php':
+            return KEY_UPDATE_URL
     return base + '/' + filename
 
 
@@ -473,6 +483,89 @@ def api(payload, url=ACTIVATION_URL, *, timeout=15):
     if not isinstance(result, dict) or result.get('success') is not True:
         raise RuntimeError('Reponse serveur invalide')
     return result
+
+
+def reset_api(action, identity, **fields):
+    return api({
+        'action': action, 'site_id': identity['site_id'],
+        'hub_identifier': identity['hub_identifier'], **fields,
+    }, endpoint(identity, 'hub_reset_api.php'), timeout=22)
+
+
+def reset_local_paths():
+    root = SHARED_FILE.parent.parent
+    shared_paths = (SHARED_FILE, SHARED_ARCHIVE, SHARED_FILE.parent / 'schedule_state.json',
+                    root / 'www' / 'niusmart' / 'schedules.json')
+    if any(not path.parent.resolve().is_relative_to(root.resolve()) for path in shared_paths):
+        raise RuntimeError('Dossier de remise à zéro invalide')
+    return (*shared_paths, CONFIG_FILE, BACKUP_FILE, PENDING_FILE, ROTATION_FILE, IDENTIFIER_FILE,
+            NETBIRD_PENDING_FILE, TUYA_INVENTORY_FILE, TUYA_MANUAL_IP_FILE, TUYA_SWITCHES_FILE,
+            TUYA_MODULE_ORDER_FILE, TUYA_ACTIVE_ATTEMPT_FILE, *(DATA_DIR / name for name in (
+                'last_niusmart_sync.json', 'homeassistant_bootstrap.json', 'tuya_feed.json',
+                'tuya_discovery.json', 'niu_batch_events.sqlite3', 'niu_batch_events.sqlite3-wal',
+                'niu_batch_events.sqlite3-shm', 'solar_mqtt_topics.json', 'climate_mqtt_topics.json',
+                'qx210_traffic.json',
+            )))
+
+
+def authorize_local_reset(code, netbird_ip):
+    config = load_active_config()
+    if not validate_identity_for_sync(config) or PENDING_FILE.exists() or ROTATION_FILE.exists():
+        raise RuntimeError('Hub indisponible pour la remise à zéro')
+    if any(path.is_dir() or (path.parent.exists() and not os.access(path.parent, os.W_OK))
+           for path in reset_local_paths()):
+        raise RuntimeError('Dossier de remise à zéro non accessible')
+    reply = reset_api('authorize', config, code=code, api_key=config['api_key'], netbird_ip=netbird_ip)
+    if (reply.get('status') != 'authorized' or type(reply.get('request_id')) is not int
+            or reply['request_id'] < 1 or not re.fullmatch(r'[a-f0-9]{64}', str(reply.get('receipt')))
+            or not re.fullmatch(r'hub-[a-f0-9]{12}', str(reply.get('temporary_name')))):
+        raise RuntimeError('Autorisation de remise à zéro invalide')
+    write_json_atomic(RESET_FILE, {
+        **{key: config[key] for key in ('site_id', 'hub_identifier', 'api_base_url')},
+        **{key: reply[key] for key in ('request_id', 'receipt', 'temporary_name')},
+    })
+    RESET_RESTART.set()
+
+
+def complete_local_reset():
+    # Run after process restart so no worker has the old event database open.
+    pending = load_json(RESET_FILE)
+    if not isinstance(pending, dict):
+        raise RuntimeError('Journal de remise à zéro invalide')
+    for path in reset_local_paths():
+        path.unlink(missing_ok=True)
+    reply = reset_api('complete', pending, request_id=pending['request_id'], receipt=pending['receipt'])
+    if reply.get('status') != 'completed':
+        raise RuntimeError('Confirmation de remise à zéro invalide')
+    write_json_atomic(RESET_COMPLETE_FILE, {'temporary_name': pending['temporary_name']})
+    RESET_FILE.unlink()
+
+
+def reset_sync_loop():
+    global RESET_AVAILABLE
+    while not STOP.is_set():
+        try:
+            if RESET_FILE.exists():
+                with LOCK:
+                    if not RESET_RESTART.is_set():
+                        complete_local_reset()
+            else:
+                config = load_active_config()
+                if validate_identity_for_sync(config) and not PENDING_FILE.exists():
+                    reply = reset_api('status', config, api_key=config['api_key'])
+                    RESET_AVAILABLE = reply.get('status') == 'awaiting_code'
+                else:
+                    RESET_AVAILABLE = False
+        except urllib.error.HTTPError as exc:
+            RESET_AVAILABLE = False
+            if exc.code != 404 or RESET_FILE.exists():
+                diagnostic_error('hub_reset_error', exc)
+        except Exception as exc:
+            RESET_AVAILABLE = False
+            diagnostic_error('hub_reset_error', exc)
+        if RESET_RESTART.wait(20):
+            time.sleep(1)
+            os.execv(sys.executable, [sys.executable, *sys.argv])
 
 
 def make_backup(config):
@@ -704,6 +797,8 @@ def confirm_pending():
 def recover_if_needed():
     """Restore a missing HA configuration after server validation of the saved identity."""
     with LOCK:
+        if RESET_FILE.exists():
+            return False
         current = load_active_config()
         if SHARED_FILE.exists() or validate_identity_for_sync(current) or PENDING_FILE.exists() or ROTATION_FILE.exists():
             return False
@@ -960,7 +1055,7 @@ def tuya_discovery_loop():
 def tuya_state_loop():
     from hub_modules import DP_ID, TOPIC_ID
     from hub_mqtt import RelayCommandListener, mqtt_service
-    from hub_tuya_cloud import read_cloud_states
+    from hub_tuya_cloud import read_cloud_sources
 
     cloud_job = cloud_feed = None
     cloud_sample = ({}, {})
@@ -981,9 +1076,15 @@ def tuya_state_loop():
                 diagnostic_error('tuya_cloud_read_error', exc)
             cloud_job = None
         if cloud_job is None and now >= next_cloud_attempt:
-            cloud_feed = feed
-            cloud_job = cloud_executor.submit(read_cloud_states, feed)
             next_cloud_attempt = now + 60
+            config = load_active_config()
+            if (validate_identity_for_sync(config) and not PENDING_FILE.exists()
+                    and (config['site_id'], config['device_code']) == (feed['site_id'], feed['hub_id'])):
+                cloud_feed = feed
+                cloud_job = cloud_executor.submit(
+                    read_cloud_sources, config, feed,
+                    lambda exc: diagnostic_error('tuya_portal_cloud_read_error', exc),
+                )
         return cloud_sample if now - cloud_read_at < 90 else ({}, {})
 
     sent = {}
@@ -1043,7 +1144,10 @@ def mqtt_dependency_loop():
         config = load_active_config()
         if validate_identity_for_sync(config) and not PENDING_FILE.exists():
             try:
-                MQTT_BROKER_STATUS = provision_mqtt(root)
+                options = load_json(ADDON_OPTIONS) or {}
+                MQTT_BROKER_STATUS = provision_mqtt(
+                    root, options.get('router_mqtt_password'), DATA_DIR / 'mqtt_router_restart_pending',
+                )
             except Exception as exc:
                 MQTT_BROKER_STATUS = 'error'
                 diagnostic_error('mqtt_dependency_error', exc)
@@ -1137,19 +1241,24 @@ def cellular_web_sync_loop():
 
 def solar_web_sync_loop():
     sent = None
+    last_sent_at = 0
     interval = SOLAR_WEB_INTERVAL
     while not STOP.is_set():
         try:
             config = load_active_config()
             sample = SOLAR_WEB_SAMPLE
             if (sample and sample is not sent and validate_identity_for_sync(config)
-                    and not PENDING_FILE.exists() and requested_sync_mode(config) == 'normal'
+                    and not PENDING_FILE.exists()
                     and sample[0] == (config['site_id'], config['hub_identifier'])
                     and (config.get('site_config') or {}).get('has_solar_panels') == 1
                     and 0 <= time.time() - sample[1]['sampled_at'] <= 60):
-                send_solar_web_sample(config, sample[1])
-                sent = sample
-                interval = SOLAR_WEB_INTERVAL
+                now = time.monotonic()
+                if (sent is None or sent[0] != sample[0] or requested_sync_mode(config) == 'normal'
+                        or now - last_sent_at >= ECO_BATCH_INTERVAL):
+                    send_solar_web_sample(config, sample[1])
+                    sent = sample
+                    last_sent_at = now
+                    interval = SOLAR_WEB_INTERVAL
         except Exception as exc:
             diagnostic_error('solar_web_sync_error', exc)
             interval = min(interval * 2, 300)
@@ -1377,21 +1486,24 @@ def tablet_loop():
 
 
 def homeassistant_bootstrap_loop():
-    from hub_bootstrap import configure_bms, connect_mqtt_integration, install_bms, install_dashboards, install_inputs
+    from hub_bootstrap import (configure_bms, connect_bluetooth_integration, connect_mqtt_integration,
+                               install_bms, install_dashboards, install_inputs)
 
     root = SHARED_FILE.parent.parent
     marker = DATA_DIR / 'homeassistant_bootstrap.json'
-    mqtt_ready = dashboards_ready = False
+    bluetooth_ready = mqtt_ready = dashboards_ready = False
     last_bms_status = None
     while not STOP.is_set():
         try:
             config = load_active_config()
             if validate_identity_for_sync(config) and not PENDING_FILE.exists():
                 identity = {key: config[key] for key in ('hub_identifier', 'site_id')}
-                if load_json(marker) != identity:
-                    return
+                initialize_homeassistant = load_json(marker) == identity
                 addon_options = load_json(ADDON_OPTIONS) or {}
-                tablet_enabled = addon_options.get('local_tablet') is True
+                tablet_enabled = initialize_homeassistant and addon_options.get('local_tablet') is True
+                solar_enabled = (config.get('site_config') or {}).get('has_solar_panels') == 1
+                addresses = addon_options.get('bms_addresses') or []
+                bluetooth_required = solar_enabled or bool(addresses) or addon_options.get('bms_sync') is True
                 if tablet_enabled and not dashboards_ready:
                     try:
                         install_dashboards(root)
@@ -1399,25 +1511,34 @@ def homeassistant_bootstrap_loop():
                         diagnostic('homeassistant_bootstrap', phase='tablet', result='ready')
                     except Exception as exc:
                         diagnostic_error('homeassistant_bootstrap_tablet_error', exc)
-                if not mqtt_ready and MQTT_BROKER_STATUS in ('ready', 'existing_configuration'):
+                if bluetooth_required and not bluetooth_ready:
+                    try:
+                        bluetooth_ready = connect_bluetooth_integration(root)
+                        if bluetooth_ready:
+                            diagnostic('homeassistant_bootstrap', phase='bluetooth', result='ready')
+                    except Exception as exc:
+                        diagnostic_error('homeassistant_bootstrap_bluetooth_error', exc)
+                if MQTT_BROKER_STATUS == 'existing_configuration':
+                    mqtt_ready = True
+                if not mqtt_ready and MQTT_BROKER_STATUS == 'ready':
                     if connect_mqtt_integration(root):
                         install_inputs(root, config['device_code'])
                         mqtt_ready = True
                         diagnostic('homeassistant_bootstrap', phase='mqtt', result='ready')
                 bms_ready = True
-                if (config.get('site_config') or {}).get('has_solar_panels') == 1:
+                if solar_enabled or addresses:
                     added = install_bms(root)
-                    addresses = addon_options.get('bms_addresses') or []
                     if added:
                         diagnostic('homeassistant_bootstrap', phase='bms_integration',
                                    result='redémarrage de Home Assistant requis')
-                    if addresses:
+                    if addresses and bluetooth_ready:
                         bms_status = configure_bms(root, addresses)
                         if bms_status != last_bms_status:
                             diagnostic('homeassistant_bootstrap', phase='bms', result=bms_status)
                             last_bms_status = bms_status
                         bms_ready = bms_status == 'prêt'
-                if mqtt_ready and bms_ready and (dashboards_ready or not tablet_enabled):
+                if (mqtt_ready and bms_ready and (bluetooth_ready or not bluetooth_required)
+                        and (dashboards_ready or not tablet_enabled)):
                     return
         except Exception as exc:
             diagnostic_error('homeassistant_bootstrap_error', exc)
@@ -1426,6 +1547,7 @@ def homeassistant_bootstrap_loop():
 
 def homeassistant_automations_loop():
     from hub_automations import AutomationConflictError, provision_automations, provision_shell_commands
+    from hub_homeassistant import core_api
 
     pending = DATA_DIR / 'automation_reload_pending.json'
     previous = None
@@ -1439,7 +1561,10 @@ def homeassistant_automations_loop():
                     diagnostic('homeassistant_shell_commands', result=commands)
                     previous = commands
                 if commands == 'prêt':
-                    result = provision_automations(root, pending, write_json_atomic)
+                    rest_services = next((entry['services'] for entry in core_api('services')
+                                          if entry['domain'] == 'rest_command'), {})
+                    result = provision_automations(root, pending, write_json_atomic,
+                                                   legacy_dometic='niusmart_send_state' in rest_services)
                     diagnostic('homeassistant_automations', result=result)
                     return
                 if commands == 'configuration personnalisée':
@@ -1454,7 +1579,7 @@ def homeassistant_automations_loop():
 
 def homeassistant_features_loop():
     from hub_eco_diagnostic import diagnostic_rows, install_eco_diagnostics
-    from hub_solar import (direct_diagnostic_rows, legacy_measures, read_solar,
+    from hub_solar import (SolarBluetoothError, direct_diagnostic_rows, legacy_measures, read_solar,
                            recently_reported, web_solar_readings)
     from hub_homeassistant import (climate_readings, climate_sources, configure_climate, configure_inputs,
                                   core_api, install_climate, publish_climate, publish_solar, solar_payloads)
@@ -1539,7 +1664,11 @@ def homeassistant_features_loop():
                             rows = direct_diagnostic_rows(measures, load)
                             direct_measures, direct_load = measures, load
                             solar_installation = 'direct'
+                    except SolarBluetoothError as exc:
+                        solar_installation = exc.status
+                        diagnostic('eco_worthy_direct_read_error', status=exc.status)
                     except Exception as exc:
+                        solar_installation = 'direct_read_failed'
                         diagnostic_error('eco_worthy_direct_read_error', exc)
                 SOLAR_DIAGNOSTICS = {"installation": solar_installation, "registres": rows}
                 SOLAR_WEB_SAMPLE = None
@@ -1648,8 +1777,13 @@ def dashboard_status():
     config = load_active_config()
     pending = PENDING_FILE.exists()
     activated = validate_identity_for_sync(config) and not pending
+    reset_pending = RESET_FILE.exists()
+    reset_complete = load_json(RESET_COMPLETE_FILE) if not activated and not reset_pending else None
     status = {
         'activated': activated,
+        'reset_available': activated and RESET_AVAILABLE,
+        'reset_pending': reset_pending,
+        'temporary_name': reset_complete.get('temporary_name') if isinstance(reset_complete, dict) else None,
         'hub_serial': hub_serial(),
         'pending': pending,
         'recovery_needed': not activated and not pending and (
@@ -1743,6 +1877,31 @@ class Handler(BaseHTTPRequestHandler):
         self.wfile.write(raw)
 
     def do_POST(self):
+        if self.path == '/reset/confirm':
+            from hub_netbird import tunnel_ipv4
+
+            netbird_ip = tunnel_ipv4()
+            if (self.headers.get('X-Niu-Hub-Request') != 'reset'
+                    or not netbird_ip or self.connection.getsockname()[0] != netbird_ip):
+                return self.send_json(403, {'success': False, 'message': 'Ouvrez cette page via NetBird.'})
+            try:
+                length = int(self.headers.get('Content-Length', '0'))
+                if not 1 <= length <= 1024:
+                    raise ValueError('Taille de requête invalide')
+                payload = json.loads(self.rfile.read(length))
+                code = payload.get('code') if isinstance(payload, dict) else None
+                if not isinstance(code, str) or not CODE_PATTERN.fullmatch(code):
+                    return self.send_json(400, {'success': False, 'message': 'Format du code invalide.'})
+                with LOCK:
+                    authorize_local_reset(code, netbird_ip)
+                return self.send_json(202, {'success': True, 'message': 'Remise à zéro autorisée. Redémarrage du service.'})
+            except urllib.error.HTTPError as exc:
+                if exc.code == 403:
+                    return self.send_json(403, {'success': False, 'message': 'Code refusé ou expiré.'})
+                diagnostic_error('hub_reset_error', exc)
+            except (ValueError, OSError, RuntimeError) as exc:
+                diagnostic_error('hub_reset_error', exc)
+            return self.send_json(503, {'success': False, 'message': 'Remise à zéro temporairement indisponible.'})
         if self.path == '/tuya/manual-ip':
             if self.headers.get('X-Niu-Hub-Request') != 'manual-ip':
                 return self.send_json(403, {'success': False, 'message': 'Requête locale invalide.'})
@@ -1811,6 +1970,8 @@ class Handler(BaseHTTPRequestHandler):
             if not isinstance(code, str) or not CODE_PATTERN.fullmatch(code):
                 return self.send_json(400, {'success':False,'message':'Code invalide. Format XXXX-XXXX-XXXX-XXXX (hexadecimal).'})
             with LOCK:
+                if RESET_FILE.exists():
+                    return self.send_json(409, {'success': False, 'message': 'Remise à zéro en cours.'})
                 if PENDING_FILE.exists():
                     try:
                         confirm_pending()
@@ -1860,12 +2021,12 @@ class Handler(BaseHTTPRequestHandler):
 
 if __name__ == '__main__':
     DATA_DIR.mkdir(parents=True, exist_ok=True)
-    if PENDING_FILE.exists():
+    if PENDING_FILE.exists() and not RESET_FILE.exists():
         try:
             confirm_pending()
         except Exception:
             diagnostic('confirmation_pending', result='retry_later')
-    if not validate_identity_for_sync(load_active_config()):
+    if not RESET_FILE.exists() and not validate_identity_for_sync(load_active_config()):
         try:
             recover_if_needed()
         except urllib.error.HTTPError as exc:
@@ -1873,6 +2034,7 @@ if __name__ == '__main__':
         except Exception as exc:
             diagnostic_error('recovery_error', exc)
     Thread(target=sync_loop, daemon=True).start()
+    Thread(target=reset_sync_loop, daemon=True).start()
     Thread(target=tablet_loop, daemon=True).start()
     Thread(target=netbird_loop, daemon=True).start()
     from hub_router_traffic import polling_loop as router_traffic_loop
