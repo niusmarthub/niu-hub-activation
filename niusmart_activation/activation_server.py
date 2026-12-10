@@ -91,6 +91,7 @@ SYNC_INTERVAL = max(60, int(os.environ.get('NIU_SYNC_INTERVAL', '3600')))
 TUYA_READ_INTERVAL = 1
 MQTT_STATE_REFRESH = 30
 FEATURE_STATE_REFRESH = 5
+SOLAR_BLUETOOTH_REFRESH = 60
 SOLAR_WEB_INTERVAL = 30
 TUYA_DISCOVERY_ENABLED = os.environ.get('NIU_TUYA_DISCOVERY', '1') == '1'
 TUYA_SCAN_INTERVAL = max(120, int(os.environ.get('NIU_TUYA_SCAN_INTERVAL', '300')))
@@ -1710,6 +1711,8 @@ def homeassistant_features_loop():
     reload_flag = DATA_DIR / 'mqtt_inputs_reload.json'
     solar_file = DATA_DIR / 'solar_mqtt_topics.json'
     climate_file = DATA_DIR / 'climate_mqtt_topics.json'
+    direct_solar_identity = None
+    next_solar_read = 0
     while not STOP.is_set():
         config = load_active_config()
         if validate_identity_for_sync(config) and not PENDING_FILE.exists():
@@ -1734,6 +1737,10 @@ def homeassistant_features_loop():
             solar_installation = 'disabled'
             legacy_eco = root / 'custom_components' / 'eco_worthy'
             use_direct_solar = solar_enabled and not legacy_eco.exists() and not legacy_eco.is_symlink()
+            current_solar_identity = (config['site_id'], config['hub_identifier']) if use_direct_solar else None
+            if current_solar_identity != direct_solar_identity:
+                direct_solar_identity = current_solar_identity
+                next_solar_read = 0
             if solar_enabled and not use_direct_solar:
                 try:
                     solar_installation = install_eco_diagnostics(root)
@@ -1767,10 +1774,12 @@ def homeassistant_features_loop():
                 CLIMATE_STATUS = {'installation': climate_installation, 'mqtt_entities': active_climate,
                                   'zones': zones}
 
-            if 'has_solar_panels' in options:
+            now = time.monotonic()
+            if 'has_solar_panels' in options and (not use_direct_solar or now >= next_solar_read):
                 direct_measures = direct_load = None
                 rows = diagnostic_rows(states or []) if solar_enabled else []
                 if use_direct_solar:
+                    next_solar_read = now + SOLAR_BLUETOOTH_REFRESH
                     solar_installation = 'direct_wait'
                     try:
                         addon = load_json(ADDON_OPTIONS) or {}
@@ -1821,6 +1830,9 @@ def homeassistant_features_loop():
                 except Exception as exc:
                     SOLAR_STATUS = solar_payloads(hub_id, None)[1] if solar_enabled else {}
                     diagnostic_error('eco_worthy_mqtt_error', exc)
+        else:
+            direct_solar_identity = None
+            next_solar_read = 0
         STOP.wait(FEATURE_STATE_REFRESH)
 
 

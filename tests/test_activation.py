@@ -210,7 +210,7 @@ class ActivationTest(unittest.TestCase):
             hub.solar_web_sync_loop()
         self.assertEqual([item.args[1] for item in send.call_args_list], [samples[0], samples[2]])
 
-    def test_solar_read_failure_keeps_the_last_sample_timestamp(self):
+    def test_direct_solar_reads_every_minute_and_keeps_the_last_sample_timestamp(self):
         import hub_homeassistant
         import hub_solar
 
@@ -218,17 +218,24 @@ class ActivationTest(unittest.TestCase):
         start = 1760000000
         measurements = [0] * 15
         load = [0] * 15
+        wall_time = iter([start, start + 60])
+        monotonic_time = iter([0, 5, 59, 60, 65])
         with (patch.object(hub, "SOLAR_WEB_SAMPLE", None),
               patch.object(hub, "SOLAR_DIAGNOSTICS", {}),
               patch.object(hub, "SOLAR_STATUS", {}),
               patch.object(hub, "STOP") as stop,
-              patch.object(hub.time, "time", side_effect=[start, start + 5]),
+              patch.object(hub, "time") as clock,
               patch.object(hub_solar, "read_solar", side_effect=[
-                  (measurements, load), hub_solar.SolarBluetoothError("direct_not_found")]),
-              patch.object(hub_homeassistant, "configure_inputs"),
-              patch.object(hub_homeassistant, "publish_solar")):
-            stop.is_set.side_effect = [False, False, True]
+                  (measurements, load), hub_solar.SolarBluetoothError("direct_not_found")]) as read,
+              patch.object(hub_homeassistant, "configure_inputs") as configure_inputs,
+              patch.object(hub_homeassistant, "publish_solar") as publish):
+            clock.time.side_effect = wall_time
+            clock.monotonic.side_effect = monotonic_time
+            stop.is_set.side_effect = [False] * 5 + [True]
             hub.homeassistant_features_loop()
+            self.assertEqual(configure_inputs.call_count, 5)
+            self.assertEqual(read.await_count, 2)
+            self.assertEqual(publish.call_count, 2)
             self.assertEqual(hub.SOLAR_WEB_SAMPLE[1]["sampled_at"], start)
             self.assertEqual(hub.SOLAR_DIAGNOSTICS["installation"], "direct_not_found")
 
