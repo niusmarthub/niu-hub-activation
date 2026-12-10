@@ -270,6 +270,10 @@ foreach ($units as $unit) {
                     <input type="hidden" name="csrf" value="<?= hubManagementText($token) ?>">
                     <button type="submit" name="action" value="request_reset">Demander une remise à zéro</button>
                 </form>
+            <?php elseif ($resets === null): ?>
+                <p>Remise à zéro indisponible. Vérifie la migration et la connexion à la base de données.</p>
+            <?php elseif (!$inventoryHub && (!$reset || $reset['state'] !== 'completed')): ?>
+                <p>Le hub doit apparaître dans l’inventaire avant de demander une remise à zéro.</p>
             <?php endif; ?>
         </section>
     <?php endforeach; ?>

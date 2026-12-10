@@ -113,9 +113,10 @@ STATE_RESCAN = Event()
 BATCH_WAKE = Event()
 SYNC_REQUEST = Event()
 RESET_RESTART = Event()
-RESET_AVAILABLE = False
+RESET_STATUS = (None, 'checking')
 DISCOVERY_STATUS = 'En attente'
 TUYA_TARGETS = None
+TUYA_CLOUD_STATUS = (None, {})
 MODULE_STATUS = {'scanned_at': None, 'modules': [], 'error': None, 'energy_mqtt': 'En attente de l’inventaire',
                  'tuya_mqtt': 'En attente de l’inventaire'}
 SOLAR_STATUS = {}
@@ -505,6 +506,7 @@ def reset_local_paths():
                 'tuya_discovery.json', 'niu_batch_events.sqlite3', 'niu_batch_events.sqlite3-wal',
                 'niu_batch_events.sqlite3-shm', 'solar_mqtt_topics.json', 'climate_mqtt_topics.json',
                 'qx210_traffic.json',
+                'hub_provisioning.json', 'mqtt_router_restart_pending', 'bms_core_restart_pending',
             )))
 
 
@@ -542,8 +544,9 @@ def complete_local_reset():
 
 
 def reset_sync_loop():
-    global RESET_AVAILABLE
+    global RESET_STATUS
     while not STOP.is_set():
+        identity = None
         try:
             if RESET_FILE.exists():
                 with LOCK:
@@ -552,16 +555,19 @@ def reset_sync_loop():
             else:
                 config = load_active_config()
                 if validate_identity_for_sync(config) and not PENDING_FILE.exists():
+                    identity = (config['site_id'], config['hub_identifier'])
                     reply = reset_api('status', config, api_key=config['api_key'])
-                    RESET_AVAILABLE = reply.get('status') == 'awaiting_code'
+                    state = reply.get('status')
+                    RESET_STATUS = (identity, state if state in ('awaiting_code', 'none') else 'unavailable')
                 else:
-                    RESET_AVAILABLE = False
+                    RESET_STATUS = (None, 'checking')
         except urllib.error.HTTPError as exc:
-            RESET_AVAILABLE = False
+            RESET_STATUS = (identity, {404: 'api_missing', 401: 'access_denied', 403: 'access_denied'}.get(
+                exc.code, 'unavailable'))
             if exc.code != 404 or RESET_FILE.exists():
                 diagnostic_error('hub_reset_error', exc)
         except Exception as exc:
-            RESET_AVAILABLE = False
+            RESET_STATUS = (identity, 'unavailable')
             diagnostic_error('hub_reset_error', exc)
         if RESET_RESTART.wait(20):
             time.sleep(1)
@@ -1063,6 +1069,22 @@ def tuya_state_loop():
     next_cloud_attempt = 0
     last_values = {}
 
+    def report_cloud(feed, status, modules=None):
+        global TUYA_CLOUD_STATUS
+        if TUYA_TARGETS and TUYA_TARGETS[0] is feed:
+            TUYA_CLOUD_STATUS = (feed, {
+                'status': status,
+                'modules': modules,
+                'checked_at': datetime.now(timezone.utc).isoformat(timespec='seconds'),
+            })
+
+    def report_cloud_error(feed, exc):
+        status = 'unavailable'
+        if isinstance(exc, urllib.error.HTTPError):
+            status = {404: 'api_missing', 401: 'access_denied', 403: 'access_denied'}.get(exc.code, status)
+        report_cloud(feed, status)
+        diagnostic_error('tuya_portal_cloud_read_error', exc)
+
     def cloud_fallback():
         nonlocal cloud_job, cloud_feed, cloud_sample, cloud_read_at, next_cloud_attempt
         feed = targets[0]
@@ -1083,7 +1105,8 @@ def tuya_state_loop():
                 cloud_feed = feed
                 cloud_job = cloud_executor.submit(
                     read_cloud_sources, config, feed,
-                    lambda exc: diagnostic_error('tuya_portal_cloud_read_error', exc),
+                    lambda exc: report_cloud_error(feed, exc),
+                    on_portal_result=lambda count: report_cloud(feed, 'ready' if count else 'empty', count),
                 )
         return cloud_sample if now - cloud_read_at < 90 else ({}, {})
 
@@ -1135,18 +1158,68 @@ def tuya_state_loop():
             listener.close()
 
 
+def load_provisioning(config):
+    record = load_json(DATA_DIR / 'hub_provisioning.json')
+    identity = [config['site_id'], config['device_code'], config['hub_identifier']]
+    return record['settings'] if isinstance(record, dict) and record.get('identity') == identity else {}
+
+
+def refresh_provisioning(config):
+    from hub_event_queue import check_identity, post_json
+
+    reply = post_json(config['api_base_url'], config, 'hub_provisioning_api.php',
+                      {'hub_identifier': config['hub_identifier']}, timeout=8)
+    check_identity(reply, config)
+    settings = reply.get('settings')
+    if reply.get('hub_identifier') != config['hub_identifier'] or not isinstance(settings, dict):
+        raise RuntimeError('Profil de provisionnement invalide')
+    address = r'(?:[a-fA-F0-9]{2}:){5}[a-fA-F0-9]{2}'
+    batteries = settings.get('bms_devices', {})
+    solar_address = settings.get('solar_bluetooth_address')
+    password = settings.get('router_mqtt_password')
+    if (not isinstance(batteries, dict) or len(batteries) > 32
+            or any(not re.fullmatch(address, mac) or not isinstance(name, str)
+                   or not 1 <= len(name.strip()) <= 64 for mac, name in batteries.items())
+            or (solar_address is not None and (not isinstance(solar_address, str)
+                                               or not re.fullmatch(address, solar_address)))
+            or (password is not None and (not isinstance(password, str) or not 1 <= len(password.encode()) <= 256))):
+        raise ValueError('Paramètres de provisionnement invalides')
+    if PENDING_FILE.exists() or RESET_FILE.exists() or load_active_config() != config:
+        return
+    profile = {'bms_devices': {mac.upper(): name.strip() for mac, name in batteries.items()},
+               'solar_bluetooth_address': solar_address, 'router_mqtt_password': password}
+    if profile != load_provisioning(config):
+        write_json_atomic(DATA_DIR / 'hub_provisioning.json', {
+            'identity': [config['site_id'], config['device_code'], config['hub_identifier']],
+            'settings': profile,
+        })
+
+
 def mqtt_dependency_loop():
     from hub_mqtt import provision_mqtt
 
     global MQTT_BROKER_STATUS
     root = SHARED_FILE.parent.parent
+    next_profile_refresh = 0
+    previous_identity = None
     while not STOP.is_set():
         config = load_active_config()
         if validate_identity_for_sync(config) and not PENDING_FILE.exists():
+            identity = (config['site_id'], config['hub_identifier'], config['api_base_url'])
+            now = time.monotonic()
+            if identity != previous_identity or now >= next_profile_refresh:
+                previous_identity = identity
+                next_profile_refresh = now + 300
+                try:
+                    refresh_provisioning(config)
+                except (OSError, ValueError, RuntimeError) as exc:
+                    diagnostic_error('hub_provisioning_error', exc)
             try:
                 options = load_json(ADDON_OPTIONS) or {}
+                profile = load_provisioning(config)
                 MQTT_BROKER_STATUS = provision_mqtt(
-                    root, options.get('router_mqtt_password'), DATA_DIR / 'mqtt_router_restart_pending',
+                    root, profile.get('router_mqtt_password') or options.get('router_mqtt_password'),
+                    DATA_DIR / 'mqtt_router_restart_pending',
                 )
             except Exception as exc:
                 MQTT_BROKER_STATUS = 'error'
@@ -1302,6 +1375,11 @@ BMS_SNAPSHOT = None
 BMS_REFRESH_INTERVAL = 5 * 60
 
 
+def bms_sync_enabled(config, addon_options):
+    return ((config.get('site_config') or {}).get('has_solar_panels') == 1
+            or addon_options.get('bms_sync') is True)
+
+
 def bms_capture_loop():
     from hub_bms import read_battery_readings
     from hub_event_queue import EventQueue, check_identity, post_json
@@ -1312,8 +1390,8 @@ def bms_capture_loop():
     while not STOP.is_set():
         try:
             config = load_active_config()
-            enabled = (load_json(ADDON_OPTIONS) or {}).get('bms_sync') is True
-            if enabled and validate_identity_for_sync(config) and not PENDING_FILE.exists():
+            if (validate_identity_for_sync(config) and not PENDING_FILE.exists()
+                    and bms_sync_enabled(config, load_json(ADDON_OPTIONS) or {})):
                 binding = EventQueue.identity(config)
                 now = time.monotonic()
                 if supported != binding and now >= next_probe:
@@ -1324,7 +1402,9 @@ def bms_capture_loop():
                     if 'bms_ble_v1' in reply.get('capabilities', []):
                         supported = binding
                 if supported == binding:
-                    BMS_SNAPSHOT = (binding, now, read_battery_readings())
+                    BMS_SNAPSHOT = (binding, now, read_battery_readings(
+                        SHARED_FILE.parent.parent, load_provisioning(config).get('bms_devices', {}),
+                    ))
                 else:
                     BMS_SNAPSHOT = None
             else:
@@ -1488,9 +1568,11 @@ def tablet_loop():
 def homeassistant_bootstrap_loop():
     from hub_bootstrap import (configure_bms, connect_bluetooth_integration, connect_mqtt_integration,
                                install_bms, install_dashboards, install_inputs)
+    from hub_netbird import supervisor
 
     root = SHARED_FILE.parent.parent
     marker = DATA_DIR / 'homeassistant_bootstrap.json'
+    bms_restart = DATA_DIR / 'bms_core_restart_pending'
     bluetooth_ready = mqtt_ready = dashboards_ready = False
     last_bms_status = None
     while not STOP.is_set():
@@ -1502,8 +1584,8 @@ def homeassistant_bootstrap_loop():
                 addon_options = load_json(ADDON_OPTIONS) or {}
                 tablet_enabled = initialize_homeassistant and addon_options.get('local_tablet') is True
                 solar_enabled = (config.get('site_config') or {}).get('has_solar_panels') == 1
-                addresses = addon_options.get('bms_addresses') or []
-                bluetooth_required = solar_enabled or bool(addresses) or addon_options.get('bms_sync') is True
+                addresses = load_provisioning(config).get('bms_devices') or addon_options.get('bms_addresses') or []
+                bluetooth_required = bool(addresses) or bms_sync_enabled(config, addon_options)
                 if tablet_enabled and not dashboards_ready:
                     try:
                         install_dashboards(root)
@@ -1525,21 +1607,21 @@ def homeassistant_bootstrap_loop():
                         install_inputs(root, config['device_code'])
                         mqtt_ready = True
                         diagnostic('homeassistant_bootstrap', phase='mqtt', result='ready')
-                bms_ready = True
                 if solar_enabled or addresses:
                     added = install_bms(root)
-                    if added:
-                        diagnostic('homeassistant_bootstrap', phase='bms_integration',
-                                   result='redémarrage de Home Assistant requis')
+                    if added is True:
+                        bms_restart.touch()
+                    if bms_restart.exists():
+                        supervisor('/core/restart', {}, timeout=45)
+                        bms_restart.unlink(missing_ok=True)
+                        bluetooth_ready = False
+                        STOP.wait(60)
+                        continue
                     if addresses and bluetooth_ready:
                         bms_status = configure_bms(root, addresses)
                         if bms_status != last_bms_status:
                             diagnostic('homeassistant_bootstrap', phase='bms', result=bms_status)
                             last_bms_status = bms_status
-                        bms_ready = bms_status == 'prêt'
-                if (mqtt_ready and bms_ready and (bluetooth_ready or not bluetooth_required)
-                        and (dashboards_ready or not tablet_enabled)):
-                    return
         except Exception as exc:
             diagnostic_error('homeassistant_bootstrap_error', exc)
         STOP.wait(60)
@@ -1653,7 +1735,8 @@ def homeassistant_features_loop():
                     solar_installation = 'direct_wait'
                     try:
                         addon = load_json(ADDON_OPTIONS) or {}
-                        address = (addon.get('solar_bluetooth_address') or '').strip()
+                        address = (load_provisioning(config).get('solar_bluetooth_address')
+                                   or addon.get('solar_bluetooth_address') or '').strip()
                         measures, load = asyncio.run(read_solar(address))
                         current = load_active_config()
                         if (not validate_identity_for_sync(current) or PENDING_FILE.exists()
@@ -1666,7 +1749,10 @@ def homeassistant_features_loop():
                             solar_installation = 'direct'
                     except SolarBluetoothError as exc:
                         solar_installation = exc.status
-                        diagnostic('eco_worthy_direct_read_error', status=exc.status)
+                        cause = exc.__cause__
+                        diagnostic('eco_worthy_direct_read_error', status=exc.status,
+                                   cause=type(cause).__name__ if cause else None,
+                                   errno=cause.errno if isinstance(cause, OSError) else None)
                     except Exception as exc:
                         solar_installation = 'direct_read_failed'
                         diagnostic_error('eco_worthy_direct_read_error', exc)
@@ -1779,9 +1865,13 @@ def dashboard_status():
     activated = validate_identity_for_sync(config) and not pending
     reset_pending = RESET_FILE.exists()
     reset_complete = load_json(RESET_COMPLETE_FILE) if not activated and not reset_pending else None
+    reset_identity, reset_state = RESET_STATUS
+    if not activated or reset_identity != (config['site_id'], config['hub_identifier']):
+        reset_state = 'checking'
     status = {
         'activated': activated,
-        'reset_available': activated and RESET_AVAILABLE,
+        'reset_available': activated and not reset_pending and reset_state == 'awaiting_code',
+        'reset_status': reset_state,
         'reset_pending': reset_pending,
         'temporary_name': reset_complete.get('temporary_name') if isinstance(reset_complete, dict) else None,
         'hub_serial': hub_serial(),
@@ -1794,6 +1884,13 @@ def dashboard_status():
     }
     if activated:
         site = config.get('site_config') or {}
+        targets = TUYA_TARGETS
+        cloud_feed, cloud = TUYA_CLOUD_STATUS
+        if (not targets or not targets[0]['modules']
+                or (targets[0]['site_id'], targets[0]['hub_id']) != (config['site_id'], config['device_code'])):
+            cloud = {'status': 'no_modules'}
+        elif cloud_feed is not targets[0]:
+            cloud = {'status': 'standby'}
         sync = load_json(DATA_DIR / 'last_niusmart_sync.json')
         last_sync = None
         if isinstance(sync, dict) and (sync.get('hub_identifier'), sync.get('site_id')) == (
@@ -1814,6 +1911,8 @@ def dashboard_status():
             'climate': CLIMATE_STATUS,
             'can': CAN_STATUS,
             'mqtt_broker': MQTT_BROKER_STATUS,
+            'bms_sync': bms_sync_enabled(config, load_json(ADDON_OPTIONS) or {}),
+            'tuya_cloud': cloud,
             'discovery': DISCOVERY_STATUS,
             'discovery_enabled': TUYA_DISCOVERY_ENABLED,
             **MODULE_STATUS,

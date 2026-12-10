@@ -101,8 +101,24 @@ def battery_readings(rows):
             yield (f"sensor.niu_bms_{device}_{metric}", str(value), f"{battery['name']} · {label}")
 
 
-def read_battery_readings():
+def read_battery_readings(root=None, names_by_address=None):
     rows = core_api("template", json.dumps({"template": BMS_TEMPLATE}).encode("utf-8"))
     if not isinstance(rows, list):
         raise RuntimeError("Inventaire BMS Home Assistant invalide")
+    if names_by_address:
+        from hub_bootstrap import config_entries
+
+        registry = root / ".storage/core.device_registry"
+        devices = json.loads(registry.read_text(encoding="utf-8"))["data"]["devices"] if registry.is_file() else []
+        labels = {entry["entry_id"]: names_by_address[str(entry["unique_id"]).upper()]
+                  for entry in config_entries(root)
+                  if entry.get("domain") == "bms_ble" and str(entry.get("unique_id")).upper() in names_by_address}
+        labels_by_device = {}
+        for device in devices:
+            matches = {labels[entry] for entry in device["config_entries"] if entry in labels}
+            if len(matches) == 1:
+                labels_by_device[device["id"]] = matches.pop()
+        if labels_by_device:
+            rows = [dict(row, device_name=labels_by_device[row["device_id"]])
+                    if row.get("device_id") in labels_by_device else row for row in rows]
     return tuple(battery_readings(rows))

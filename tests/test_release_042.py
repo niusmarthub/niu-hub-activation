@@ -2,7 +2,7 @@ import tempfile
 import unittest
 import urllib.error
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 from hub_bms import battery_readings
 from hub_event_queue import EventQueue
@@ -11,6 +11,12 @@ from test_activation import CONFIG, HUB_ID, SITE, hub
 
 
 class BatteryReadingTests(unittest.TestCase):
+    def test_solar_enables_bms_sync_and_manual_option_still_works(self):
+        solar = {'site_config': {'has_solar_panels': 1}}
+        self.assertTrue(hub.bms_sync_enabled(solar, {'bms_sync': False}))
+        self.assertTrue(hub.bms_sync_enabled({}, {'bms_sync': True}))
+        self.assertFalse(hub.bms_sync_enabled({'site_config': {'has_solar_panels': 0}}, {}))
+
     def test_cell_values_and_mode_remain_bound_to_each_battery(self):
         devices = ('a' * 32, 'b' * 32, 'c' * 32, 'd' * 32)
         rows = []
@@ -148,7 +154,10 @@ class CloudSondeTests(unittest.TestCase):
                             'other-site': {'va_temperature': 999}}}
         with (patch('hub_tuya_cloud.post_json', return_value=reply) as request,
               patch('hub_tuya_cloud.read_cloud_states') as homeassistant):
-            self.assertEqual(read_cloud_sources(CONFIG, feed, self.fail), ({'sonde-1': {'1': 192}}, {}))
+            report = Mock()
+            self.assertEqual(read_cloud_sources(CONFIG, feed, self.fail, on_portal_result=report),
+                             ({'sonde-1': {'1': 192}}, {}))
+            report.assert_called_once_with(1)
             request.assert_called_once_with(CONFIG['api_base_url'], CONFIG, 'hub_tuya_cloud_api.php', {}, timeout=22)
             homeassistant.assert_not_called()
 

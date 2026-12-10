@@ -10,6 +10,28 @@ import activation_server as activation
 
 
 class HubBootstrapTest(unittest.TestCase):
+    def test_private_profile_is_bound_to_the_activated_hub(self):
+        config = {"site_id": 3, "device_code": "REM-0022", "hub_identifier": "niu-test",
+                  "api_base_url": "https://niusmart.com"}
+        reply = {**config, "success": True, "settings": {
+            "router_mqtt_password": "secret-test",
+            "bms_devices": {"aa:bb:cc:dd:ee:ff": "Batterie B1"},
+        }}
+        with (tempfile.TemporaryDirectory() as directory,
+              patch.multiple(activation, DATA_DIR=Path(directory), PENDING_FILE=Path(directory) / "pending",
+                             RESET_FILE=Path(directory) / "reset"),
+              patch.object(activation, "load_active_config", return_value=config),
+              patch("hub_event_queue.post_json", return_value=reply)):
+            activation.refresh_provisioning(config)
+            self.assertEqual(activation.load_provisioning(config)["router_mqtt_password"], "secret-test")
+            self.assertEqual(activation.load_provisioning(config)["bms_devices"],
+                             {"AA:BB:CC:DD:EE:FF": "Batterie B1"})
+            self.assertEqual(activation.load_provisioning({**config, "hub_identifier": "niu-other"}), {})
+            self.assertEqual((Path(directory) / "hub_provisioning.json").stat().st_mode & 0o777, 0o600)
+            with patch("hub_event_queue.post_json", return_value={**reply, "hub_identifier": "niu-other"}):
+                with self.assertRaises(RuntimeError):
+                    activation.refresh_provisioning(config)
+
     def test_existing_solar_hub_provisions_mqtt_and_bms_without_reinstalling_dashboard(self):
         config = {"hub_identifier": "niu-test", "site_id": 22, "device_code": "REM-0022",
                   "site_config": {"has_solar_panels": 1}}

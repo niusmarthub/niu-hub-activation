@@ -125,11 +125,15 @@ def configure_router_login(password, restart_pending):
     if not isinstance(options, dict) or not isinstance(options.get("logins"), list):
         raise RuntimeError("La configuration Mosquitto ne contient pas la liste des comptes locaux.")
     logins = options["logins"]
-    existing = [item for item in logins if item.get("username") == "niusmart_mqtt"]
-    if not existing:
+    router_login = {"username": "niusmart_mqtt", "password": password}
+    existing = [item for item in logins if item.get("username") == router_login["username"]]
+    if (len(existing) != 1 or existing[0].get("password") != password
+            or existing[0].get("password_pre_hashed")):
+        updated = [item for item in logins if item.get("username") != router_login["username"]]
+        updated.append(router_login)
         restart_pending.touch()
         supervisor(f"{path}/options", {
-            "options": {**options, "logins": [*logins, {"username": "niusmart_mqtt", "password": password}]},
+            "options": {**options, "logins": updated},
         })
     if restart_pending.exists():
         supervisor(f"{path}/restart", {}, timeout=45)

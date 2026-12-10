@@ -2,6 +2,34 @@
 
 Ce dépôt contient l’add-on Home Assistant et ses tests Python. Les fichiers cPanel de la version 0.4.2 sont livrés séparément.
 
+## Version 2026.12.10.02
+
+- Le hub récupère le profil privé de son unité sur `hub_provisioning_api.php` au démarrage et toutes les cinq minutes. Il crée ou corrige le compte Mosquitto `niusmart_mqtt`, associe les BMS attribués et utilise leurs noms pour les mesures publiées. L’option solaire active la synchronisation BMS.
+- Niu Hub Activation affiche le résultat du secours Tuya Cloud, la remise à zéro et des diagnostics Bluetooth plus précis. La remise à zéro se demande avec le compte root dans Gestion des hubs et se confirme par code sur le hub via NetBird.
+
+### Fichiers cPanel
+
+- Dossier web de NiuSmart. Déployer `web/hub_provisioning_api.php`, `web/hub_inventory_api.php`, `web/hub_management.php`, `web/hub_tuya_cloud_api.php`, `web/hub_reset_api.php` et `web/hub_reset_common.php`.
+- Dossier privé `niusmart_private`. Installer `web/smartlife_read_states.py` et créer `hub_provisioning.json` avec des permissions limitées au compte cPanel. Garder ce JSON hors du dossier web. Exemple de structure pour REM-0022, site 3.
+
+```json
+{
+  "3": {
+    "REM-0022": {
+      "router_mqtt_password": "<mot de passe MQTT de Smartlink>",
+      "bms_devices": {
+        "00:11:22:33:44:55": "Batterie B1"
+      },
+      "solar_bluetooth_address": "00:11:22:33:44:66"
+    }
+  }
+}
+```
+
+Remplacer les exemples par les valeurs de l’unité. Omets `solar_bluetooth_address` si le hub ne voit qu’un seul MPPT-BT02. Une option locale existante sert de secours si sa valeur manque dans le profil. Le prélèvement des mesures BMS nécessite que `hub_batch_api.php` annonce déjà la capacité `bms_ble_v1`.
+
+- Base de données. Appliquer `migrations/20261209_site_identifiers.sql` et `migrations/20261209_hub_reset.sql` si elles sont absentes. Le secours Tuya utilise la session Smart Life de l’unité, et la remise à zéro utilise la configuration NetBird et le courriel root décrits ci-dessous.
+
 ## Version 2026.12.10.01
 
 - Le numéro de version suit le format `AAAA.MM.JJ.RR`, où `RR` est le numéro de révision de la journée. Mettre à jour `web/hub_inventory_api.php` sur NiuSmart pour que le portail accepte ce format et continue d’accepter les anciennes versions.

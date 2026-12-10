@@ -95,10 +95,21 @@ def web_solar_readings(status):
 
 async def read_solar(address):
     from bleak import BleakClient, BleakScanner
-    from bleak.exc import BleakError
+    from bleak.exc import BleakDBusError, BleakError
 
     try:
         discovered = await BleakScanner.discover(timeout=5, return_adv=True)
+    except FileNotFoundError as exc:
+        raise SolarBluetoothError("direct_dbus_missing") from exc
+    except PermissionError as exc:
+        raise SolarBluetoothError("direct_dbus_denied") from exc
+    except BleakDBusError as exc:
+        status = {
+            "org.freedesktop.DBus.Error.AccessDenied": "direct_dbus_denied",
+            "org.freedesktop.DBus.Error.ServiceUnknown": "direct_bluez_unavailable",
+            "org.bluez.Error.NotReady": "direct_adapter_not_ready",
+        }.get(exc.dbus_error, "direct_scan_failed")
+        raise SolarBluetoothError(status) from exc
     except (BleakError, OSError, RuntimeError) as exc:
         raise SolarBluetoothError("direct_scan_failed") from exc
     matches = [

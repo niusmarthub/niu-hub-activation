@@ -32,6 +32,9 @@ class OptionalModuleTests(unittest.TestCase):
             scan.side_effect = BleakError("Bluetooth unavailable")
             with self.assertRaisesRegex(SolarBluetoothError, "direct_scan_failed"):
                 asyncio.run(read_solar(""))
+            scan.side_effect = FileNotFoundError("D-Bus socket")
+            with self.assertRaisesRegex(SolarBluetoothError, "direct_dbus_missing"):
+                asyncio.run(read_solar(""))
 
     def setUp(self):
         temporary = tempfile.TemporaryDirectory()
@@ -156,12 +159,13 @@ class OptionalModuleTests(unittest.TestCase):
                 "/addons/core_mosquitto/info", "/addons/core_mosquitto/start",
             ])
 
-    def test_router_login_provisioning_resumes_restart_without_replacing_accounts(self):
+    def test_router_login_provisioning_updates_only_router_account_and_retries_restart(self):
         pending = self.root / "mqtt_restart_pending"
         other = {"username": "other", "password": "other-test"}
-        router = {"username": "niusmart_mqtt", "password": "existing-test"}
+        router = {"username": "niusmart_mqtt", "password": "new-test"}
         path = "/addons/core_mosquitto"
-        options = {"logins": [other], "require_certificate": False}
+        old_router = {**router, "password": "old-hashed-test", "password_pre_hashed": True}
+        options = {"logins": [other, old_router], "require_certificate": False}
         saved = {"logins": [other, router], "require_certificate": False}
         with (patch.object(hub_mqtt, "mqtt_service", return_value={"host": "core-mosquitto"}),
               patch("hub_netbird.supervisor", side_effect=[
@@ -177,5 +181,13 @@ class OptionalModuleTests(unittest.TestCase):
             updates = [entry for entry in supervisor.call_args_list if entry.args[0].endswith("/options")]
             self.assertEqual(len(updates), 1)
             self.assertEqual(updates[0].args, (path + "/options", {"options": {
-                **options, "logins": [other, {"username": "niusmart_mqtt", "password": "new-test"}],
+                **options, "logins": [other, router],
             }}))
+
+    def test_router_login_provisioning_creates_missing_account(self):
+        pending = self.root / "mqtt_restart_pending"
+        with patch("hub_netbird.supervisor", side_effect=[{"options": {"logins": []}}, {}, {}]) as supervisor:
+            self.assertEqual(hub_mqtt.configure_router_login("new-test", pending), "starting")
+            self.assertEqual(supervisor.call_args_list[1].args, ("/addons/core_mosquitto/options", {
+                "options": {"logins": [{"username": "niusmart_mqtt", "password": "new-test"}]},
+            }))

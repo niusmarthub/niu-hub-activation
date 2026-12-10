@@ -32,6 +32,7 @@
     dl .line + .line { margin-top: 7px; }
     details { border: 1px solid #294963; border-radius: 9px; padding: 12px; }
     details + details { margin-top: 10px; }
+    #resetPanel > * + * { margin-top: 10px; }
     summary { cursor: pointer; font-weight: 650; }
     summary > * { display: inline-block; margin: 2px 0 2px 7px; vertical-align: middle; }
     summary > a { margin-left: 0; color: inherit; }
@@ -84,11 +85,15 @@
         <input id="code" placeholder="ABCD-1234-ABCD-1234" maxlength="19" autocomplete="off" required>
         <button type="submit">Activer le hub</button>
       </form>
-      <form id="resetForm" hidden>
-        <label for="resetCode">Code de remise à zéro envoyé à root@niusmart.com</label>
-        <input id="resetCode" maxlength="19" autocomplete="off" required>
-        <button type="submit">Confirmer la remise à zéro</button>
-      </form>
+      <details id="resetPanel" hidden>
+        <summary>Remise à zéro du hub</summary>
+        <p id="resetStatus" role="status"></p>
+        <form id="resetForm" hidden>
+          <label for="resetCode">Code envoyé à root@niusmart.com</label>
+          <input id="resetCode" maxlength="19" autocomplete="off" required>
+          <button type="submit">Confirmer la remise à zéro</button>
+        </form>
+      </details>
       <p id="message" role="status" hidden></p>
     </section>
     <div id="dashboard" hidden>
@@ -108,6 +113,8 @@
             <div class="line"><dt>Port CAN 0</dt><dd id="can0">En attente</dd></div>
             <div class="line"><dt>Port CAN 1</dt><dd id="can1">En attente</dd></div>
             <div class="line"><dt>États des modules Tuya dans MQTT</dt><dd id="tuya-mqtt"></dd></div>
+            <div class="line"><dt>Secours Tuya Cloud (Smart Life)</dt><dd id="tuyaCloud"></dd></div>
+            <div class="line"><dt>Synchronisation des batteries BMS</dt><dd id="bmsSync"></dd></div>
             <div class="line"><dt>Mesures d’énergie MQTT</dt><dd id="mqtt"></dd></div>
           </dl>
         </section>
@@ -303,7 +310,21 @@
       if (!response.ok) throw new Error('État du hub indisponible.');
       const data = await response.json();
       activation.hidden = data.activated || data.pending || data.recovery_needed || data.reset_pending;
-      node('resetForm').hidden = !data.reset_available;
+      const resetPanel = node('resetPanel');
+      const resetForm = node('resetForm');
+      if (data.reset_available && resetForm.hidden) resetPanel.open = true;
+      resetPanel.hidden = !data.activated && !data.reset_pending;
+      const resetLabels = {
+        checking: 'Vérification auprès de NiuSmart…',
+        none: 'Depuis Gestion des hubs dans NiuSmart, demande un code avec le compte root. Ouvre ensuite cette page via NetBird.',
+        awaiting_code: 'Code en attente. Saisis-le ici depuis la connexion NetBird.',
+        api_missing: 'L’API de remise à zéro est introuvable sur le portail NiuSmart.',
+        access_denied: 'Le portail NiuSmart a refusé la vérification de ce hub.',
+        unavailable: 'La vérification de la remise à zéro est temporairement indisponible.',
+      };
+      node('resetStatus').textContent = data.reset_pending ? 'Remise à zéro en cours…' :
+        resetLabels[data.reset_status] || resetLabels.checking;
+      resetForm.hidden = !data.reset_available;
       node('dashboard').hidden = !data.activated;
       node('hubState').textContent = data.activated ? `Activé · ${data.hub}` :
         data.pending ? 'Confirmation en attente' :
@@ -365,6 +386,19 @@
         node(port).textContent = details.join(' · ');
       }
       node('tuya-mqtt').textContent = data.tuya_mqtt;
+      const cloud = data.tuya_cloud || {};
+      const cloudLabels = {
+        no_modules: 'En attente de modules Smart Life',
+        standby: 'En veille · vérifié lorsque la lecture locale échoue',
+        ready: 'Mesures reçues pour ' + (cloud.modules ?? 0) + ' module(s)',
+        empty: 'Aucune mesure exploitable reçue',
+        api_missing: 'API Smart Life introuvable sur le portail',
+        access_denied: 'Accès refusé par le portail',
+        unavailable: 'Lecture Smart Life indisponible',
+      };
+      node('tuyaCloud').textContent = (cloudLabels[cloud.status] || 'En attente') + (cloud.checked_at
+        ? ' · ' + formatSyncTime(cloud.checked_at, data.site_timezone) : '');
+      node('bmsSync').textContent = data.bms_sync ? 'Activée' : 'Désactivée';
       node('mqtt').textContent = data.energy_mqtt;
       const brokers = {
         ready: 'Disponible', starting: 'Démarrage de Mosquitto',
@@ -386,6 +420,10 @@
       const diagnostics = {
         direct_wait: 'En attente de la lecture Bluetooth par Niu Hub.',
         direct_scan_failed: 'Le balayage Bluetooth du hub a échoué. Consultez le journal.',
+        direct_dbus_missing: 'Le hub ne trouve pas le service système D-Bus.',
+        direct_dbus_denied: 'Le hub n’a pas accès au service Bluetooth via D-Bus.',
+        direct_bluez_unavailable: 'Le service Bluetooth BlueZ est indisponible.',
+        direct_adapter_not_ready: 'L’adaptateur Bluetooth du hub n’est pas prêt.',
         direct_not_found: 'Le hub ne détecte pas l’adaptateur MPPT-BT02 avec les paramètres actuels.',
         direct_multiple: 'Plusieurs adaptateurs MPPT-BT02 sont visibles. Indiquez celui du site dans solar_bluetooth_address.',
         direct_modbus_timeout: 'Le MPPT-BT02 a été détecté, mais la réponse Modbus a expiré.',

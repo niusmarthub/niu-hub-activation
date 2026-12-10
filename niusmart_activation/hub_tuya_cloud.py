@@ -170,12 +170,15 @@ def read_portal_states(config, feed):
     return result
 
 
-def read_cloud_sources(config, feed, on_portal_error):
+def read_cloud_sources(config, feed, on_portal_error, *, on_portal_result=None):
     try:
         portal = read_portal_states(config, feed)
     except (OSError, RuntimeError, ValueError) as exc:
         on_portal_error(exc)
         portal = {}
+    else:
+        if on_portal_result:
+            on_portal_result(len(portal))
     if len(portal) == len(feed["modules"]):
         return portal, {}
     try:
