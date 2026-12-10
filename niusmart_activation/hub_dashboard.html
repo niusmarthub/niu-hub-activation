@@ -106,6 +106,7 @@
           <h2 id="servicesTitle">Services</h2>
           <dl>
             <div class="line"><dt>Courtier MQTT</dt><dd id="mqttBroker"></dd></div>
+            <div class="line"><dt>Bluetooth</dt><dd id="bluetoothStatus">En attente</dd></div>
             <div class="line"><dt>NetBird</dt><dd id="netbird"></dd></div>
             <div class="line"><dt>Connexion au routeur</dt><dd id="routerConnection">En attente</dd></div>
             <div class="line"><dt>Carte SIM</dt><dd id="routerSim">En attente</dd></div>
@@ -398,6 +399,29 @@
       };
       node('tuyaCloud').textContent = (cloudLabels[cloud.status] || 'En attente') + (cloud.checked_at
         ? ' · ' + formatSyncTime(cloud.checked_at, data.site_timezone) : '');
+      const bluetooth = data.bluetooth || {};
+      const bluetoothLabels = {
+        no_adapter: 'Aucun adaptateur détecté',
+        dbus_missing: 'Bus système D-Bus introuvable',
+        bluez_unavailable: 'Service BlueZ indisponible',
+        access_denied: 'Accès Bluetooth refusé',
+        unavailable: 'État indisponible',
+      };
+      const adapters = (bluetooth.adapters || []).map(({name, powered}) =>
+        `${name} ${powered === true ? 'activé' : powered === false ? 'éteint' : 'état inconnu'}`);
+      const bluetoothDetails = [adapters.join(', ') || bluetoothLabels[bluetooth.state] || 'En attente'];
+      const bluetoothRecovery = {
+        requested: 'Activation demandée, confirmation en attente',
+        failed: 'Impossible d’activer automatiquement l’adaptateur',
+      };
+      if (bluetoothRecovery[bluetooth.recovery]) bluetoothDetails.push(bluetoothRecovery[bluetooth.recovery]);
+      const bluetoothIntegration = {
+        configured: 'Intégration Home Assistant configurée',
+        disabled: 'Intégration Home Assistant désactivée',
+        not_configured: 'Intégration Home Assistant à ajouter',
+      };
+      if (bluetoothIntegration[bluetooth.home_assistant]) bluetoothDetails.push(bluetoothIntegration[bluetooth.home_assistant]);
+      node('bluetoothStatus').textContent = bluetoothDetails.join(' · ');
       node('bmsSync').textContent = data.bms_sync ? 'Activée' + (data.bms_setup ? ' · ' + data.bms_setup : '') : 'Désactivée';
       node('mqtt').textContent = data.energy_mqtt;
       const brokers = {

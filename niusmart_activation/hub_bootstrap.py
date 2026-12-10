@@ -120,14 +120,76 @@ def discovered_config_flow(domain, source):
 
 
 def connect_bluetooth_integration(root):
-    if any(row.get("domain") == "bluetooth" for row in config_entries(root)):
-        return True
+    entries = [row for row in config_entries(root) if row.get("domain") == "bluetooth"]
+    if entries:
+        if any(row.get("disabled_by") is None for row in entries):
+            return True
+        if len(entries) == 1 and entries[0].get("disabled_by") == "user":
+            with core_dashboard_session() as call:
+                result = call("config_entries/disable", entry_id=entries[0]["entry_id"], disabled_by=None)
+            return result.get("require_restart") is False
+        return False
     flow = discovered_config_flow("bluetooth", "integration_discovery")
     if flow is None:
         flow = core_api(CONFIG_FLOW, b'{"handler":"bluetooth"}')
     if flow.get("type") == "form" and flow.get("step_id") == "single_adapter":
         flow = core_api(config_flow_path(flow), b"{}")
     return flow.get("type") == "create_entry" or flow.get("reason") == "already_configured"
+
+
+async def bluetooth_adapter_status(enable_if_off=False):
+    from asyncio import timeout
+    from dbus_fast import BusType, Message, MessageFlag, MessageType, Variant
+    from dbus_fast.aio import MessageBus
+
+    try:
+        async with timeout(3):
+            bus = MessageBus(bus_type=BusType.SYSTEM)
+            try:
+                await bus.connect()
+                reply = await bus.call(Message(
+                    destination="org.bluez", path="/",
+                    interface="org.freedesktop.DBus.ObjectManager",
+                    member="GetManagedObjects",
+                    flags=MessageFlag.NONE if enable_if_off else MessageFlag.NO_AUTOSTART,
+                ))
+                if reply.message_type == MessageType.ERROR:
+                    return {"state": {
+                        "org.freedesktop.DBus.Error.ServiceUnknown": "bluez_unavailable",
+                        "org.freedesktop.DBus.Error.NameHasNoOwner": "bluez_unavailable",
+                        "org.freedesktop.DBus.Error.AccessDenied": "access_denied",
+                    }.get(reply.error_name, "unavailable")}
+
+                adapters = {}
+                for path, interfaces in sorted(reply.body[0].items()):
+                    if "org.bluez.Adapter1" in interfaces:
+                        powered = interfaces["org.bluez.Adapter1"].get("Powered")
+                        adapters[path] = powered.value if powered is not None else None
+
+                recovery = None
+                if enable_if_off and len(adapters) == 1:
+                    path, powered = next(iter(adapters.items()))
+                    if powered is False:
+                        result = await bus.call(Message(
+                            destination="org.bluez", path=path,
+                            interface="org.freedesktop.DBus.Properties",
+                            member="Set", signature="ssv",
+                            body=["org.bluez.Adapter1", "Powered", Variant("b", True)],
+                            flags=MessageFlag.NO_AUTOSTART,
+                        ))
+                        recovery = "failed" if result.message_type == MessageType.ERROR else "requested"
+                return {
+                    "state": "detected" if adapters else "no_adapter",
+                    "adapters": [{"name": path.rsplit("/", 1)[-1], "powered": powered}
+                                 for path, powered in adapters.items()],
+                    "recovery": recovery,
+                }
+            finally:
+                bus.disconnect()
+    except FileNotFoundError:
+        return {"state": "dbus_missing"}
+    except PermissionError:
+        return {"state": "access_denied"}
 
 
 def install_bms(root, source=BMS_SOURCE):

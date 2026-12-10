@@ -1373,6 +1373,7 @@ def entity_state_sync_loop():
 
 BMS_SNAPSHOT = None
 BMS_SETUP_STATUS = (None, None)
+BLUETOOTH_STATUS = {'state': 'checking'}
 BMS_REFRESH_INTERVAL = 5 * 60
 
 
@@ -1593,12 +1594,14 @@ def homeassistant_bootstrap_loop():
                         diagnostic('homeassistant_bootstrap', phase='tablet', result='ready')
                     except Exception as exc:
                         diagnostic_error('homeassistant_bootstrap_tablet_error', exc)
-                if bluetooth_required and not bluetooth_ready:
+                if bluetooth_required:
                     try:
+                        was_ready = bluetooth_ready
                         bluetooth_ready = connect_bluetooth_integration(root)
-                        if bluetooth_ready:
+                        if bluetooth_ready and not was_ready:
                             diagnostic('homeassistant_bootstrap', phase='bluetooth', result='ready')
                     except Exception as exc:
+                        bluetooth_ready = False
                         diagnostic_error('homeassistant_bootstrap_bluetooth_error', exc)
                 if MQTT_BROKER_STATUS == 'existing_configuration':
                     mqtt_ready = True
@@ -1664,6 +1667,35 @@ def homeassistant_automations_loop():
         except Exception as exc:
             diagnostic_error('homeassistant_automations_error', exc)
         STOP.wait(60)
+
+
+def bluetooth_status_loop():
+    from hub_bootstrap import bluetooth_adapter_status, config_entries
+
+    global BLUETOOTH_STATUS
+    root = SHARED_FILE.parent.parent
+    while not STOP.is_set():
+        try:
+            config = load_active_config()
+            options = load_json(ADDON_OPTIONS) or {}
+            needs_bluetooth = (validate_identity_for_sync(config) and not PENDING_FILE.exists()
+                               and bool(bms_sync_enabled(config, options) or options.get('bms_addresses')
+                                        or load_provisioning(config).get('bms_devices')))
+            hardware = asyncio.run(bluetooth_adapter_status(enable_if_off=needs_bluetooth))
+        except Exception as exc:
+            hardware = {'state': 'unavailable'}
+            if BLUETOOTH_STATUS['state'] != 'unavailable':
+                diagnostic_error('bluetooth_status_error', exc)
+
+        try:
+            entries = [entry for entry in config_entries(root) if entry.get('domain') == 'bluetooth']
+            integration = ('configured' if any(entry.get('disabled_by') is None for entry in entries)
+                           else 'disabled' if entries else 'not_configured')
+        except (OSError, ValueError, KeyError, TypeError):
+            integration = 'unknown'
+
+        BLUETOOTH_STATUS = {**hardware, 'home_assistant': integration}
+        STOP.wait(30)
 
 
 def homeassistant_features_loop():
@@ -1925,6 +1957,7 @@ def dashboard_status():
             'mqtt_broker': MQTT_BROKER_STATUS,
             'bms_sync': bms_sync_enabled(config, load_json(ADDON_OPTIONS) or {}),
             'bms_setup': bms_setup if bms_binding == binding else None,
+            'bluetooth': BLUETOOTH_STATUS,
             'tuya_cloud': cloud,
             'discovery': DISCOVERY_STATUS,
             'discovery_enabled': TUYA_DISCOVERY_ENABLED,
@@ -2155,6 +2188,7 @@ if __name__ == '__main__':
     Thread(target=eco_control_loop, daemon=True).start()
     Thread(target=homeassistant_features_loop, daemon=True).start()
     Thread(target=homeassistant_bootstrap_loop, daemon=True).start()
+    Thread(target=bluetooth_status_loop, daemon=True).start()
     Thread(target=homeassistant_automations_loop, daemon=True).start()
     Thread(target=can_watchdog_loop, daemon=True).start()
     Thread(target=solar_web_sync_loop, daemon=True).start()

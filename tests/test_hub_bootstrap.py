@@ -1,15 +1,50 @@
+import asyncio
 import json
 import tempfile
 import unittest
 from contextlib import contextmanager
 from pathlib import Path
-from unittest.mock import Mock, call, patch
+from unittest.mock import AsyncMock, Mock, call, patch
 
 import hub_bootstrap as bootstrap
 import activation_server as activation
 
 
 class HubBootstrapTest(unittest.TestCase):
+    def test_bluetooth_status_only_enables_a_single_off_adapter_when_requested(self):
+        from dbus_fast import MessageFlag, MessageType, Variant
+
+        for powered, needed, multiple, should_enable in (
+            (False, True, False, True), (True, True, False, False),
+            (False, False, False, False), (False, True, True, False),
+        ):
+            with self.subTest(powered=powered, needed=needed, multiple=multiple):
+                paths = ["/org/bluez/hci0", "/org/bluez/hci1"] if multiple else ["/org/bluez/hci0"]
+                adapters = {path: {"org.bluez.Adapter1": {"Powered": Variant("b", powered)}} for path in paths}
+                read = Mock(message_type=MessageType.METHOD_RETURN, body=[adapters])
+                bus = Mock(connect=AsyncMock(), call=AsyncMock(side_effect=[read, read]))
+                with patch("dbus_fast.aio.MessageBus", return_value=bus):
+                    status = asyncio.run(bootstrap.bluetooth_adapter_status(needed))
+                self.assertEqual(status["adapters"][0], {"name": "hci0", "powered": powered})
+                self.assertEqual(status["recovery"], "requested" if should_enable else None)
+                self.assertEqual(bus.call.await_count, 1 + should_enable)
+                query = bus.call.await_args_list[0].args[0]
+                self.assertEqual(query.flags, MessageFlag.NONE if needed else MessageFlag.NO_AUTOSTART)
+                if should_enable:
+                    request = bus.call.await_args.args[0]
+                    self.assertEqual((request.path, request.member), (paths[0], "Set"))
+                    self.assertIs(request.body[2].value, True)
+                bus.disconnect.assert_called_once()
+
+    def test_bluetooth_reenables_a_disabled_home_assistant_integration(self):
+        with (patch.object(bootstrap, "config_entries", return_value=[
+            {"domain": "bluetooth", "entry_id": "bluetooth-entry", "disabled_by": "user"}]),
+              patch.object(bootstrap, "core_dashboard_session") as session):
+            command = session.return_value.__enter__.return_value
+            command.return_value = {"require_restart": False}
+            self.assertTrue(bootstrap.connect_bluetooth_integration(Path("/unused")))
+        command.assert_called_once_with("config_entries/disable", entry_id="bluetooth-entry", disabled_by=None)
+
     def test_private_profile_is_bound_to_the_activated_hub(self):
         config = {"site_id": 3, "device_code": "REM-0022", "hub_identifier": "niu-test",
                   "api_base_url": "https://niusmart.com"}

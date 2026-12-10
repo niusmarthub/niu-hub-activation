@@ -4,6 +4,8 @@ Ce dépôt contient l’add-on Home Assistant et ses tests Python. Les fichiers 
 
 ## Version 2026.12.10.03
 
+- La page du hub affiche l’état des adaptateurs Bluetooth et de l’intégration Home Assistant. Si un hub activé a besoin du Bluetooth, l’add-on tente de rallumer son unique adaptateur et de réactiver l’intégration si elle était désactivée manuellement.
+
 - Remonte à NiuSmart les changements de noms MQTT même si la valeur du capteur reste identique. Le hub conserve les identifiants des entités utilisées par les associations du portail.
 - Active la synchronisation BMS par défaut et affiche son état de configuration. L’ajout automatique des batteries utilise les adresses Bluetooth attribuées à l’unité.
 - Conserve la dernière mesure solaire valide pendant une interruption de lecture et affiche son horodatage dans le diagnostic.
