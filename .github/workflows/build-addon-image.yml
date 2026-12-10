@@ -70,7 +70,7 @@ jobs:
       packages: write
     if: >-
       github.event_name == 'workflow_dispatch' ||
-      (github.event_name == 'push' && endsWith(github.event.head_commit.message, '[publish 2026.12.10.01]'))
+      (github.event_name == 'push' && endsWith(github.event.head_commit.message, format('[publish {0}]', needs.validate.outputs.version)))
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
