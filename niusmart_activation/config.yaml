@@ -1,5 +1,5 @@
 name: "Niu Hub Activation"
-version: "2026.12.10.02"
+version: "2026.12.10.03"
 slug: "niu_activation"
 # Image multiarchitecture construite et publiee par GitHub Actions.
 # Le Supervisor telecharge la version correspondante au lieu de compiler sur le hub.
@@ -27,7 +27,7 @@ ports_description:
   8099/tcp: "Interface d'activation Niu Hub (reseau local uniquement)"
 options:
   local_tablet: true
-  bms_sync: false
+  bms_sync: true
   bms_addresses: []
 schema:
   local_tablet: bool

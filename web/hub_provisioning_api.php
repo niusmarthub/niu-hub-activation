@@ -62,6 +62,11 @@ try {
         if (!is_array($profile)) {
             provisioningReply(503);
         }
+        // Only the MQTT password can be shared across units.
+        $defaultPassword = $settings['_defaults']['router_mqtt_password'] ?? null;
+        if (!isset($profile['router_mqtt_password']) && $defaultPassword !== null) {
+            $profile['router_mqtt_password'] = $defaultPassword;
+        }
     }
     provisioningReply(200, [
         'site_id' => $site, 'device_code' => $device, 'hub_identifier' => $identity,

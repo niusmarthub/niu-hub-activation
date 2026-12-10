@@ -1334,7 +1334,7 @@ def solar_web_sync_loop():
                     interval = SOLAR_WEB_INTERVAL
         except Exception as exc:
             diagnostic_error('solar_web_sync_error', exc)
-            interval = min(interval * 2, 300)
+            interval = min(interval * 2, 60)
         STOP.wait(interval)
 
 
@@ -1372,12 +1372,13 @@ def entity_state_sync_loop():
 
 
 BMS_SNAPSHOT = None
+BMS_SETUP_STATUS = (None, None)
 BMS_REFRESH_INTERVAL = 5 * 60
 
 
 def bms_sync_enabled(config, addon_options):
     return ((config.get('site_config') or {}).get('has_solar_panels') == 1
-            or addon_options.get('bms_sync') is True)
+            or addon_options.get('bms_sync', True) is True)
 
 
 def bms_capture_loop():
@@ -1566,6 +1567,7 @@ def tablet_loop():
 
 
 def homeassistant_bootstrap_loop():
+    global BMS_SETUP_STATUS
     from hub_bootstrap import (configure_bms, connect_bluetooth_integration, connect_mqtt_integration,
                                install_bms, install_dashboards, install_inputs)
     from hub_netbird import supervisor
@@ -1574,7 +1576,6 @@ def homeassistant_bootstrap_loop():
     marker = DATA_DIR / 'homeassistant_bootstrap.json'
     bms_restart = DATA_DIR / 'bms_core_restart_pending'
     bluetooth_ready = mqtt_ready = dashboards_ready = False
-    last_bms_status = None
     while not STOP.is_set():
         try:
             config = load_active_config()
@@ -1583,7 +1584,6 @@ def homeassistant_bootstrap_loop():
                 initialize_homeassistant = load_json(marker) == identity
                 addon_options = load_json(ADDON_OPTIONS) or {}
                 tablet_enabled = initialize_homeassistant and addon_options.get('local_tablet') is True
-                solar_enabled = (config.get('site_config') or {}).get('has_solar_panels') == 1
                 addresses = load_provisioning(config).get('bms_devices') or addon_options.get('bms_addresses') or []
                 bluetooth_required = bool(addresses) or bms_sync_enabled(config, addon_options)
                 if tablet_enabled and not dashboards_ready:
@@ -1607,7 +1607,7 @@ def homeassistant_bootstrap_loop():
                         install_inputs(root, config['device_code'])
                         mqtt_ready = True
                         diagnostic('homeassistant_bootstrap', phase='mqtt', result='ready')
-                if solar_enabled or addresses:
+                if bluetooth_required:
                     added = install_bms(root)
                     if added is True:
                         bms_restart.touch()
@@ -1617,11 +1617,18 @@ def homeassistant_bootstrap_loop():
                         bluetooth_ready = False
                         STOP.wait(60)
                         continue
-                    if addresses and bluetooth_ready:
+                    if not bluetooth_ready:
+                        bms_status = 'Bluetooth en attente'
+                    elif addresses:
                         bms_status = configure_bms(root, addresses)
-                        if bms_status != last_bms_status:
-                            diagnostic('homeassistant_bootstrap', phase='bms', result=bms_status)
-                            last_bms_status = bms_status
+                    else:
+                        bms_status = 'Adresses BMS non renseignées pour l’ajout automatique'
+                    current_status = ((config['site_id'], config['hub_identifier']), bms_status)
+                    if current_status != BMS_SETUP_STATUS:
+                        diagnostic('homeassistant_bootstrap', phase='bms', result=bms_status)
+                        BMS_SETUP_STATUS = current_status
+                else:
+                    BMS_SETUP_STATUS = (None, None)
         except Exception as exc:
             diagnostic_error('homeassistant_bootstrap_error', exc)
         STOP.wait(60)
@@ -1757,8 +1764,9 @@ def homeassistant_features_loop():
                         solar_installation = 'direct_read_failed'
                         diagnostic_error('eco_worthy_direct_read_error', exc)
                 SOLAR_DIAGNOSTICS = {"installation": solar_installation, "registres": rows}
-                SOLAR_WEB_SAMPLE = None
-                if solar_enabled:
+                if not solar_enabled:
+                    SOLAR_WEB_SAMPLE = None
+                else:
                     try:
                         sampled_at = int(time.time())
                         if use_direct_solar:
@@ -1897,6 +1905,9 @@ def dashboard_status():
             config['hub_identifier'], config['site_id']
         ):
             last_sync = sync.get('at')
+        binding = (config['site_id'], config['hub_identifier'])
+        bms_binding, bms_setup = BMS_SETUP_STATUS
+        solar_sample = SOLAR_WEB_SAMPLE
         status.update({
             'hub': config['device_code'],
             'last_niusmart_sync': last_sync,
@@ -1908,10 +1919,12 @@ def dashboard_status():
             'internet_traffic': __import__('hub_router_traffic').current_status(),
             'solar': SOLAR_STATUS,
             'solar_diagnostics': SOLAR_DIAGNOSTICS,
+            'solar_sampled_at': solar_sample[1]['sampled_at'] if solar_sample and solar_sample[0] == binding else None,
             'climate': CLIMATE_STATUS,
             'can': CAN_STATUS,
             'mqtt_broker': MQTT_BROKER_STATUS,
             'bms_sync': bms_sync_enabled(config, load_json(ADDON_OPTIONS) or {}),
+            'bms_setup': bms_setup if bms_binding == binding else None,
             'tuya_cloud': cloud,
             'discovery': DISCOVERY_STATUS,
             'discovery_enabled': TUYA_DISCOVERY_ENABLED,

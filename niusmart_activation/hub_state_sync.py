@@ -81,7 +81,7 @@ def capture_state(queue, config, row, still_active):
 
 def sync_states(config, queue, still_active, rescan):
     request = Request(
-        "http://supervisor/core/api/stream?restrict=state_changed,entity_registry_updated",
+        "http://supervisor/core/api/stream?restrict=state_changed,entity_registry_updated,device_registry_updated",
         headers={
             "Authorization": f"Bearer {os.environ['SUPERVISOR_TOKEN']}",
             "Accept": "text/event-stream",
@@ -109,24 +109,27 @@ def sync_states(config, queue, still_active, rescan):
             event = json.loads(raw)
             data = event.get("data", {})
             entity_id = data.get("entity_id")
-            if event.get("event_type") == "entity_registry_updated":
+            if event.get("event_type") in ("entity_registry_updated", "device_registry_updated"):
                 updated_inventory = read_inventory()
-                for removed_id in inventory.keys() - updated_inventory.keys():
-                    inventory.pop(removed_id)
-                for added_id in updated_inventory.keys() - inventory.keys():
-                    inventory[added_id] = updated_inventory[added_id]
-                    capture_state(queue, config, inventory[added_id], still_active)
+                for updated_id, updated in updated_inventory.items():
+                    previous = inventory.get(updated_id)
+                    if previous is None or previous["friendly_name"] != updated["friendly_name"]:
+                        capture_state(queue, config, updated, still_active)
+                inventory = updated_inventory
                 continue
             row = inventory.get(entity_id)
             state = data.get("new_state")
             if not row or not state or state["last_updated"] <= row["updated"]:
                 continue
             row["updated"] = state["last_updated"]
-            if row["state"] == state["state"] and row["source"] != "niu_can":
+            attributes = state.get("attributes", {})
+            name = attributes.get("friendly_name") or row["friendly_name"]
+            if row["state"] == state["state"] and row["friendly_name"] == name and row["source"] != "niu_can":
                 continue
             row["state"] = state["state"]
+            row["friendly_name"] = name
             if row["source"] == "niu_can":
-                row["attributes"] = state.get("attributes", {})
+                row["attributes"] = attributes
             capture_state(queue, config, row, still_active)
         if still_active():
             raise ConnectionError("Connexion aux événements Home Assistant fermée")

@@ -1,3 +1,5 @@
+import io
+import json
 import tempfile
 import unittest
 import urllib.error
@@ -7,15 +9,17 @@ from unittest.mock import Mock, patch
 from hub_bms import battery_readings
 from hub_event_queue import EventQueue
 import hub_modules
+import hub_state_sync
 from test_activation import CONFIG, HUB_ID, SITE, hub
 
 
 class BatteryReadingTests(unittest.TestCase):
-    def test_solar_enables_bms_sync_and_manual_option_still_works(self):
+    def test_bms_sync_defaults_to_on_and_solar_overrides_manual_off(self):
         solar = {'site_config': {'has_solar_panels': 1}}
         self.assertTrue(hub.bms_sync_enabled(solar, {'bms_sync': False}))
         self.assertTrue(hub.bms_sync_enabled({}, {'bms_sync': True}))
-        self.assertFalse(hub.bms_sync_enabled({'site_config': {'has_solar_panels': 0}}, {}))
+        self.assertTrue(hub.bms_sync_enabled({}, {}))
+        self.assertFalse(hub.bms_sync_enabled({'site_config': {'has_solar_panels': 0}}, {'bms_sync': False}))
 
     def test_cell_values_and_mode_remain_bound_to_each_battery(self):
         devices = ('a' * 32, 'b' * 32, 'c' * 32, 'd' * 32)
@@ -99,6 +103,23 @@ class BatchTests(unittest.TestCase):
         self.assertIsNone(self.queue.append(CONFIG, entity, 'bms_ble', '13.24', time_at + 60))
         self.assertIsNotNone(self.queue.append(CONFIG, entity, 'bms_ble', '13.24', time_at + 300, refresh=True))
         self.assertEqual([event['event_at'] for event in self.queue.pending(CONFIG)], [time_at, time_at + 300])
+
+    def test_mqtt_rename_is_sent_even_when_the_value_is_unchanged(self):
+        entity = 'sensor.rem_0021_meter_energie_directe_totale'
+        row = {'entity_id': entity, 'source': 'mqtt', 'state': '1.31',
+               'updated': '2026-12-10T16:00:00Z', 'friendly_name': 'REM-0021-METER Énergie directe totale'}
+        new_name = 'REM-0022-METER Énergie directe totale'
+        event = {'event_type': 'state_changed', 'data': {'entity_id': entity, 'new_state': {
+            'state': '1.31', 'last_updated': '2026-12-10T16:01:00Z',
+            'attributes': {'friendly_name': new_name}}}}
+        stream = io.BytesIO(b'data: ' + json.dumps(event).encode() + b'\n')
+        with (patch.dict('os.environ', {'SUPERVISOR_TOKEN': 'test'}),
+              patch.object(hub_state_sync, 'urlopen', return_value=stream),
+              patch.object(hub_state_sync, 'read_inventory', return_value={entity: row})):
+            with self.assertRaises(ConnectionError):
+                hub_state_sync.sync_states(CONFIG, self.queue, lambda: True, Mock(is_set=lambda: False))
+        self.assertEqual([(item['entity_id'], item['friendly_name']) for item in self.queue.pending(CONFIG)], [
+            (entity, 'REM-0021-METER Énergie directe totale'), (entity, new_name)])
 
     def test_control_mode_is_scoped_to_hub(self):
         with patch.object(hub, 'ECO_CONTROL', (self.queue.identity(CONFIG), 'eco')):

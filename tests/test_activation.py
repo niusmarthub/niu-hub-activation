@@ -210,6 +210,28 @@ class ActivationTest(unittest.TestCase):
             hub.solar_web_sync_loop()
         self.assertEqual([item.args[1] for item in send.call_args_list], [samples[0], samples[2]])
 
+    def test_solar_read_failure_keeps_the_last_sample_timestamp(self):
+        import hub_homeassistant
+        import hub_solar
+
+        self.put_config(dict(CONFIG, site_config=dict(CONFIG["site_config"], climate_count=0)))
+        start = 1760000000
+        measurements = [0] * 15
+        load = [0] * 15
+        with (patch.object(hub, "SOLAR_WEB_SAMPLE", None),
+              patch.object(hub, "SOLAR_DIAGNOSTICS", {}),
+              patch.object(hub, "SOLAR_STATUS", {}),
+              patch.object(hub, "STOP") as stop,
+              patch.object(hub.time, "time", side_effect=[start, start + 5]),
+              patch.object(hub_solar, "read_solar", side_effect=[
+                  (measurements, load), hub_solar.SolarBluetoothError("direct_not_found")]),
+              patch.object(hub_homeassistant, "configure_inputs"),
+              patch.object(hub_homeassistant, "publish_solar")):
+            stop.is_set.side_effect = [False, False, True]
+            hub.homeassistant_features_loop()
+            self.assertEqual(hub.SOLAR_WEB_SAMPLE[1]["sampled_at"], start)
+            self.assertEqual(hub.SOLAR_DIAGNOSTICS["installation"], "direct_not_found")
+
     def test_update_cannot_change_key_or_server(self):
         self.put_config()
         for changes in ({'api_key': NEW_KEY}, {'api_base_url': 'https://other.example'}, {'secret': 's'}):

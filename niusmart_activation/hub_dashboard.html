@@ -398,7 +398,7 @@
       };
       node('tuyaCloud').textContent = (cloudLabels[cloud.status] || 'En attente') + (cloud.checked_at
         ? ' · ' + formatSyncTime(cloud.checked_at, data.site_timezone) : '');
-      node('bmsSync').textContent = data.bms_sync ? 'Activée' : 'Désactivée';
+      node('bmsSync').textContent = data.bms_sync ? 'Activée' + (data.bms_setup ? ' · ' + data.bms_setup : '') : 'Désactivée';
       node('mqtt').textContent = data.energy_mqtt;
       const brokers = {
         ready: 'Disponible', starting: 'Démarrage de Mosquitto',
@@ -436,6 +436,10 @@
       };
       node('solarDiagnosticStatus').textContent = registers.length ? 'Dernière lecture valide' :
         diagnostics[diagnostic.installation] || 'En attente du diagnostic ECO-WORTHY';
+      if (data.solar_sampled_at) {
+        node('solarDiagnosticStatus').textContent += ' · Dernière mesure exploitable le ' +
+          formatSyncTime(new Date(data.solar_sampled_at * 1000).toISOString(), data.site_timezone);
+      }
       node('solarRegisterTable').hidden = !registers.length;
       node('solarRegisters').replaceChildren(...registers.map(r => {
         const row = element('tr');

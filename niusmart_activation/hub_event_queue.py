@@ -116,7 +116,10 @@ class EventQueue:
         if friendly_name:
             event["friendly_name"] = friendly_name.encode("utf-8")[:255].decode("utf-8", errors="ignore")
         payload = json.dumps(event, ensure_ascii=True, allow_nan=False)
-        fingerprint = json.dumps([state, attributes or {}], sort_keys=True, allow_nan=False)
+        captured = [state, attributes or {}]
+        if event.get("friendly_name", entity_id) != entity_id:
+            captured.append(event["friendly_name"])
+        fingerprint = json.dumps(captured, sort_keys=True, allow_nan=False)
         with closing(self.connect()) as db, db:
             db.execute("BEGIN IMMEDIATE")
             level, _, _ = self.disk(db)

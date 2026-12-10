@@ -2,6 +2,12 @@
 
 Ce dépôt contient l’add-on Home Assistant et ses tests Python. Les fichiers cPanel de la version 0.4.2 sont livrés séparément.
 
+## Version 2026.12.10.03
+
+- Remonte à NiuSmart les changements de noms MQTT même si la valeur du capteur reste identique. Le hub conserve les identifiants des entités utilisées par les associations du portail.
+- Active la synchronisation BMS par défaut et affiche son état de configuration. L’ajout automatique des batteries utilise les adresses Bluetooth attribuées à l’unité.
+- Conserve la dernière mesure solaire valide pendant une interruption de lecture et affiche son horodatage dans le diagnostic.
+
 ## Version 2026.12.10.02
 
 - Le hub récupère le profil privé de son unité sur `hub_provisioning_api.php` au démarrage et toutes les cinq minutes. Il crée ou corrige le compte Mosquitto `niusmart_mqtt`, associe les BMS attribués et utilise leurs noms pour les mesures publiées. L’option solaire active la synchronisation BMS.
@@ -10,13 +16,16 @@ Ce dépôt contient l’add-on Home Assistant et ses tests Python. Les fichiers 
 ### Fichiers cPanel
 
 - Dossier web de NiuSmart. Déployer `web/hub_provisioning_api.php`, `web/hub_inventory_api.php`, `web/hub_management.php`, `web/hub_tuya_cloud_api.php`, `web/hub_reset_api.php` et `web/hub_reset_common.php`.
-- Dossier privé `niusmart_private`. Installer `web/smartlife_read_states.py` et créer `hub_provisioning.json` avec des permissions limitées au compte cPanel. Garder ce JSON hors du dossier web. Exemple de structure pour REM-0022, site 3.
+- Dossier privé `niusmart_private`. Installer `web/smartlife_read_states.py` et créer `hub_provisioning.json` avec des permissions limitées au compte cPanel. Garder ce JSON hors du dossier web.
 
 ```json
 {
-  "3": {
-    "REM-0022": {
-      "router_mqtt_password": "<mot de passe MQTT de Smartlink>",
+  "_defaults": {
+    "router_mqtt_password": "<mot de passe MQTT commun de Smartlink>"
+  },
+  "ID_SITE": {
+    "CODE_UNITE": {
+      "router_mqtt_password": "<mot de passe MQTT propre à cette unité>",
       "bms_devices": {
         "00:11:22:33:44:55": "Batterie B1"
       },
@@ -26,7 +35,7 @@ Ce dépôt contient l’add-on Home Assistant et ses tests Python. Les fichiers 
 }
 ```
 
-Remplacer les exemples par les valeurs de l’unité. Omets `solar_bluetooth_address` si le hub ne voit qu’un seul MPPT-BT02. Une option locale existante sert de secours si sa valeur manque dans le profil. Le prélèvement des mesures BMS nécessite que `hub_batch_api.php` annonce déjà la capacité `bms_ble_v1`.
+Le mot de passe MQTT défini pour une unité a priorité sur `_defaults`. Sans mot de passe propre à l’unité, chaque hub activé reçoit le réglage commun, même sans entrée pour son site. Les réglages Bluetooth restent propres à chaque unité. Omets `solar_bluetooth_address` si le hub ne voit qu’un seul MPPT-BT02. Une option locale existante sert de secours si sa valeur manque dans la réponse du serveur. Le prélèvement des mesures BMS nécessite que `hub_batch_api.php` annonce déjà la capacité `bms_ble_v1`.
 
 - Base de données. Appliquer `migrations/20261209_site_identifiers.sql` et `migrations/20261209_hub_reset.sql` si elles sont absentes. Le secours Tuya utilise la session Smart Life de l’unité, et la remise à zéro utilise la configuration NetBird et le courriel root décrits ci-dessous.
 
