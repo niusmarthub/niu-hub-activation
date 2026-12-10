@@ -1,4 +1,5 @@
 """Tests sans reseau ni modification Home Assistant, bibliotheque standard."""
+import asyncio
 import importlib.util
 import io
 import json
@@ -218,24 +219,38 @@ class ActivationTest(unittest.TestCase):
         start = 1760000000
         measurements = [0] * 15
         load = [0] * 15
-        wall_time = iter([start, start + 60])
-        monotonic_time = iter([0, 5, 59, 60, 65])
+        wall_time = iter([start, start + 60, start + 180])
+        monotonic_time = iter([0, 5, 59, 60, 65, 179, 180])
+        bluetooth_loop = asyncio.new_event_loop()
+        worker = threading.Thread(target=bluetooth_loop.run_forever, daemon=True)
+        worker.start()
+        self.addCleanup(bluetooth_loop.close)
+        self.addCleanup(worker.join, 2)
+        self.addCleanup(bluetooth_loop.call_soon_threadsafe, bluetooth_loop.stop)
+        read_loops = []
+
+        async def read_pack(_address):
+            read_loops.append(asyncio.get_running_loop())
+            if len(read_loops) > 1:
+                raise hub_solar.SolarBluetoothError("direct_not_found")
+            return measurements, load
+
         with (patch.object(hub, "SOLAR_WEB_SAMPLE", None),
               patch.object(hub, "SOLAR_DIAGNOSTICS", {}),
               patch.object(hub, "SOLAR_STATUS", {}),
+              patch.object(hub, "BLUETOOTH_STATUS", {"state": "detected"}),
               patch.object(hub, "STOP") as stop,
               patch.object(hub, "time") as clock,
-              patch.object(hub_solar, "read_solar", side_effect=[
-                  (measurements, load), hub_solar.SolarBluetoothError("direct_not_found")]) as read,
+              patch.object(hub_solar, "read_solar", side_effect=read_pack),
               patch.object(hub_homeassistant, "configure_inputs") as configure_inputs,
               patch.object(hub_homeassistant, "publish_solar") as publish):
             clock.time.side_effect = wall_time
             clock.monotonic.side_effect = monotonic_time
-            stop.is_set.side_effect = [False] * 5 + [True]
-            hub.homeassistant_features_loop()
-            self.assertEqual(configure_inputs.call_count, 5)
-            self.assertEqual(read.await_count, 2)
-            self.assertEqual(publish.call_count, 2)
+            stop.is_set.side_effect = [False] * 7 + [True]
+            hub.homeassistant_features_loop(bluetooth_loop)
+            self.assertEqual(configure_inputs.call_count, 7)
+            self.assertEqual(read_loops, [bluetooth_loop] * 3)
+            self.assertEqual(publish.call_count, 3)
             self.assertEqual(hub.SOLAR_WEB_SAMPLE[1]["sampled_at"], start)
             self.assertEqual(hub.SOLAR_DIAGNOSTICS["installation"], "direct_not_found")
 

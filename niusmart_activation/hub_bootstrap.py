@@ -151,7 +151,7 @@ async def bluetooth_adapter_status(enable_if_off=False):
                     destination="org.bluez", path="/",
                     interface="org.freedesktop.DBus.ObjectManager",
                     member="GetManagedObjects",
-                    flags=MessageFlag.NONE if enable_if_off else MessageFlag.NO_AUTOSTART,
+                    flags=MessageFlag.NO_AUTOSTART,
                 ))
                 if reply.message_type == MessageType.ERROR:
                     return {"state": {

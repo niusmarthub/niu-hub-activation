@@ -92,6 +92,7 @@ TUYA_READ_INTERVAL = 1
 MQTT_STATE_REFRESH = 30
 FEATURE_STATE_REFRESH = 5
 SOLAR_BLUETOOTH_REFRESH = 60
+SOLAR_BLUETOOTH_MAX_RETRY = 300
 SOLAR_WEB_INTERVAL = 30
 TUYA_DISCOVERY_ENABLED = os.environ.get('NIU_TUYA_DISCOVERY', '1') == '1'
 TUYA_SCAN_INTERVAL = max(120, int(os.environ.get('NIU_TUYA_SCAN_INTERVAL', '300')))
@@ -1670,7 +1671,7 @@ def homeassistant_automations_loop():
         STOP.wait(60)
 
 
-def bluetooth_status_loop():
+async def bluetooth_status_loop():
     from hub_bootstrap import bluetooth_adapter_status, config_entries
 
     global BLUETOOTH_STATUS
@@ -1682,7 +1683,7 @@ def bluetooth_status_loop():
             needs_bluetooth = (validate_identity_for_sync(config) and not PENDING_FILE.exists()
                                and bool(bms_sync_enabled(config, options) or options.get('bms_addresses')
                                         or load_provisioning(config).get('bms_devices')))
-            hardware = asyncio.run(bluetooth_adapter_status(enable_if_off=needs_bluetooth))
+            hardware = await bluetooth_adapter_status(enable_if_off=needs_bluetooth)
         except Exception as exc:
             hardware = {'state': 'unavailable'}
             if BLUETOOTH_STATUS['state'] != 'unavailable':
@@ -1696,10 +1697,15 @@ def bluetooth_status_loop():
             integration = 'unknown'
 
         BLUETOOTH_STATUS = {**hardware, 'home_assistant': integration}
-        STOP.wait(30)
+        await asyncio.sleep(30)
 
 
-def homeassistant_features_loop():
+def run_bluetooth_loop(loop):
+    with asyncio.Runner(loop_factory=lambda: loop) as runner:
+        runner.run(bluetooth_status_loop())
+
+
+def homeassistant_features_loop(bluetooth_loop):
     from hub_eco_diagnostic import diagnostic_rows, install_eco_diagnostics
     from hub_solar import (SolarBluetoothError, direct_diagnostic_rows, legacy_measures, read_solar,
                            recently_reported, web_solar_readings)
@@ -1713,6 +1719,7 @@ def homeassistant_features_loop():
     climate_file = DATA_DIR / 'climate_mqtt_topics.json'
     direct_solar_identity = None
     next_solar_read = 0
+    solar_retry = SOLAR_BLUETOOTH_REFRESH
     while not STOP.is_set():
         config = load_active_config()
         if validate_identity_for_sync(config) and not PENDING_FILE.exists():
@@ -1741,6 +1748,7 @@ def homeassistant_features_loop():
             if current_solar_identity != direct_solar_identity:
                 direct_solar_identity = current_solar_identity
                 next_solar_read = 0
+                solar_retry = SOLAR_BLUETOOTH_REFRESH
             if solar_enabled and not use_direct_solar:
                 try:
                     solar_installation = install_eco_diagnostics(root)
@@ -1779,13 +1787,24 @@ def homeassistant_features_loop():
                 direct_measures = direct_load = None
                 rows = diagnostic_rows(states or []) if solar_enabled else []
                 if use_direct_solar:
-                    next_solar_read = now + SOLAR_BLUETOOTH_REFRESH
                     solar_installation = 'direct_wait'
                     try:
+                        hardware = BLUETOOTH_STATUS
+                        if hardware['state'] not in ('checking', 'detected'):
+                            raise SolarBluetoothError('direct_adapter_not_ready')
+                        if hardware.get('adapters') and all(
+                                adapter['powered'] is False for adapter in hardware['adapters']):
+                            raise SolarBluetoothError('direct_adapter_not_ready')
                         addon = load_json(ADDON_OPTIONS) or {}
                         address = (load_provisioning(config).get('solar_bluetooth_address')
                                    or addon.get('solar_bluetooth_address') or '').strip()
-                        measures, load = asyncio.run(read_solar(address))
+                        future = asyncio.run_coroutine_threadsafe(
+                            asyncio.wait_for(read_solar(address), timeout=45), bluetooth_loop)
+                        try:
+                            measures, load = future.result(timeout=50)
+                        except TimeoutError:
+                            future.cancel()
+                            raise
                         current = load_active_config()
                         if (not validate_identity_for_sync(current) or PENDING_FILE.exists()
                                 or current['device_code'] != hub_id or legacy_eco.exists()):
@@ -1804,6 +1823,10 @@ def homeassistant_features_loop():
                     except Exception as exc:
                         solar_installation = 'direct_read_failed'
                         diagnostic_error('eco_worthy_direct_read_error', exc)
+                    finally:
+                        solar_retry = (SOLAR_BLUETOOTH_REFRESH if solar_installation == 'direct'
+                                       else min(solar_retry * 2, SOLAR_BLUETOOTH_MAX_RETRY))
+                        next_solar_read = now + solar_retry
                 SOLAR_DIAGNOSTICS = {"installation": solar_installation, "registres": rows}
                 if not solar_enabled:
                     SOLAR_WEB_SAMPLE = None
@@ -1833,6 +1856,7 @@ def homeassistant_features_loop():
         else:
             direct_solar_identity = None
             next_solar_read = 0
+            solar_retry = SOLAR_BLUETOOTH_REFRESH
         STOP.wait(FEATURE_STATE_REFRESH)
 
 
@@ -2198,9 +2222,10 @@ if __name__ == '__main__':
     Thread(target=router_traffic_loop, args=(STOP,), daemon=True).start()
     Thread(target=cellular_web_sync_loop, daemon=True).start()
     Thread(target=eco_control_loop, daemon=True).start()
-    Thread(target=homeassistant_features_loop, daemon=True).start()
+    bluetooth_loop = asyncio.new_event_loop()
+    Thread(target=run_bluetooth_loop, args=(bluetooth_loop,), daemon=True).start()
+    Thread(target=homeassistant_features_loop, args=(bluetooth_loop,), daemon=True).start()
     Thread(target=homeassistant_bootstrap_loop, daemon=True).start()
-    Thread(target=bluetooth_status_loop, daemon=True).start()
     Thread(target=homeassistant_automations_loop, daemon=True).start()
     Thread(target=can_watchdog_loop, daemon=True).start()
     Thread(target=solar_web_sync_loop, daemon=True).start()

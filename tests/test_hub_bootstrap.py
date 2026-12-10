@@ -29,7 +29,7 @@ class HubBootstrapTest(unittest.TestCase):
                 self.assertEqual(status["recovery"], "requested" if should_enable else None)
                 self.assertEqual(bus.call.await_count, 1 + should_enable)
                 query = bus.call.await_args_list[0].args[0]
-                self.assertEqual(query.flags, MessageFlag.NONE if needed else MessageFlag.NO_AUTOSTART)
+                self.assertEqual(query.flags, MessageFlag.NO_AUTOSTART)
                 if should_enable:
                     request = bus.call.await_args.args[0]
                     self.assertEqual((request.path, request.member), (paths[0], "Set"))
