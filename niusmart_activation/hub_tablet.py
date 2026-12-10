@@ -7,7 +7,7 @@ import tempfile
 from pathlib import Path
 from urllib.request import Request, urlopen
 
-from hub_bms import DEVICE_ID, METRIC_BY_SUFFIX, MODEL_ENTITY
+from hub_bms import BMS_ENTITY, DEVICE_ID, METRIC_BY_SUFFIX
 from hub_homeassistant import core_api
 
 CARD_SOURCE = Path("/usr/local/share/niu_tablet")
@@ -92,7 +92,7 @@ def tablet_attributes(root, config, mappings):
                     solar[key] = entity
         if platform == "bms_ble" and options["has_solar_panels"]:
             device = entry.get("device_id") or ""
-            match = MODEL_ENTITY.fullmatch(entity)
+            match = BMS_ENTITY.fullmatch(entity)
             if match and DEVICE_ID.fullmatch(device):
                 metric = METRIC_BY_SUFFIX.get(match[1])
                 if metric:

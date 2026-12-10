@@ -9,9 +9,8 @@ BMS_SOURCE = "bms_ble"
 BMS_SUMMARY_METRICS = frozenset({"voltage", "current", "stored_energy", "design_capacity", "charge_pct"})
 STANDBY_CURRENT = 0.1
 DEVICE_ID = re.compile(r"[a-f0-9]{32}")
-MODEL_ENTITY = re.compile(r"(?:sensor|binary_sensor)\.dp04s007l4s100a_(.+?)(?:_([0-9]+))?")
 METRICS = {
-    "charge_pct": (("batterie", "battery", "battery_level"), "Charge (%)"),
+    "charge_pct": (("baterie", "batterie", "battery", "battery_level"), "Charge (%)"),
     "voltage": (("tension", "voltage"), "Tension (V)"),
     "current": (("courant", "current"), "Courant (A)"),
     "temperature": (("temperature",), "Température (°C)"),
@@ -24,12 +23,15 @@ METRICS = {
     "problem": (("probleme", "problem"), "Problème BMS"),
 }
 METRIC_BY_SUFFIX = {suffix: metric for metric, (suffixes, _) in METRICS.items() for suffix in suffixes}
+BMS_ENTITY = re.compile(
+    r"(?:sensor|binary_sensor)\.[a-z0-9_]+?_(" + "|".join(METRIC_BY_SUFFIX) + r")(?:_([0-9]+))?"
+)
 
 BMS_TEMPLATE = """
 {%- set rows = namespace(items=[]) -%}
 {%- for entity in integration_entities('bms_ble') | sort -%}
     {%- set device = device_id(entity) -%}
-    {%- if device and states[entity] and entity is match('^(sensor|binary_sensor)[.]dp04s007l4s100a_') -%}
+    {%- if device and states[entity] and entity is match('^(sensor|binary_sensor)[.]') -%}
         {%- set rows.items = rows.items + [{
             'device_id': device,
             'device_name': device_attr(device, 'name_by_user'),
@@ -57,7 +59,7 @@ def battery_readings(rows):
     batteries = {}
     for row in rows:
         device = row.get("device_id", "")
-        match = MODEL_ENTITY.fullmatch(row.get("entity_id", ""))
+        match = BMS_ENTITY.fullmatch(row.get("entity_id", ""))
         if not DEVICE_ID.fullmatch(device) or not match:
             continue
         metric = METRIC_BY_SUFFIX.get(match[1])

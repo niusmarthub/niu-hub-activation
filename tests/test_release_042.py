@@ -39,6 +39,24 @@ class BatteryReadingTests(unittest.TestCase):
             self.assertEqual(measurements[prefix + 'cell_2'], ('3.275', f'Batterie BMS {number} · Cellule 2 (V)'))
             self.assertEqual(measurements[prefix + 'cell_3'][0], 'unavailable')
 
+    def test_bms_uses_device_identity_for_default_and_renamed_entities(self):
+        rows = []
+        for slot, entity, charge in (
+            (1, 'sensor.dp04s007l4s100a_battery_2', '85'),
+            (2, 'sensor.rem_0022_baterie_02_battery', '86'),
+            (3, 'sensor.dp04s007l4s100a_battery', '82'),
+            (4, 'sensor.rem_0022_baterie_04_battery', '83'),
+        ):
+            rows.append(dict(device_id=str(slot) * 32, device_name=f'REM-0022-BATTERIE-{slot:02d}',
+                             entity_id=entity, state=charge))
+        rows.append(dict(rows[1], entity_id='sensor.rem_0022_baterie_02_delta_cell_voltage',
+                         state='0.001', cells=[3.324, 3.325]))
+        measurements = {entity: (value, label) for entity, value, label in battery_readings(rows)}
+        for slot, charge in enumerate(('85.0', '86.0', '82.0', '83.0'), 1):
+            self.assertEqual(measurements[f'sensor.niu_bms_{str(slot) * 32}_charge_pct'],
+                             (charge, f'REM-0022-BATTERIE-{slot:02d} · Charge (%)'))
+        self.assertEqual(measurements[f'sensor.niu_bms_{"2" * 32}_cell_2'][0], '3.325')
+
 
 class BatchTests(unittest.TestCase):
     def setUp(self):
